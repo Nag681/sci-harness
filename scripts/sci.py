@@ -347,6 +347,21 @@ def without_tool_folders(repo, paths):
     return [p for p in paths if not p.startswith(dirs)] if dirs else paths
 
 
+# Files that hold keys by convention, and stray notes that hold one. sci treats them as ignored when git does not track
+# them: what is in a snapshot stays in .git/ even after the file is gone.
+SECRET_FILE_RE = re.compile(r"(?:^|/)(?:\.env(?:\.(?!example|sample|template|dist|defaults?|test)[\w.-]+)?|\.netrc|\.pgpass|"
+                            r"id_(?:rsa|dsa|ecdsa|ed25519))$")
+_KEPT_OUT = {}  # {file: why} seen by this process, for one note to the human
+
+
+def holds_secret(repo, p):
+    if SECRET_FILE_RE.search(p):
+        _KEPT_OUT[p] = "can hold keys, and git does not ignore it (add it to .gitignore)"
+    elif LOOSE_TEXT_RE.match(p) and secrets_in(read_text(repo.root / p)):
+        _KEPT_OUT[p] = "holds something that looks like a key"
+    return p in _KEPT_OUT
+
+
 def snapshot(repo, cfg):
     """Tree id of the current worktree: tracked files plus small untracked files, never .sci/.
 
@@ -395,10 +410,10 @@ def snapshot(repo, cfg):
                 size = os.lstat(str(repo.root / p)).st_size
             except OSError:
                 continue
-            if size <= limit:
-                small.append(p)
-            else:
+            if size > limit:
                 big.append((p, size))
+            elif not holds_secret(repo, p):
+                small.append(p)
         for chunk in chunked(small, 200):
             git(repo.root, ["add", "--"] + [":(literal)" + p for p in chunk], env=env)
         return git(repo.root, ["write-tree"], env=env).stdout.strip(), big
@@ -6405,6 +6420,11 @@ def cmd_done(args):
             st["last_verify"] = {"t": now_iso(), "ok": True, "task": None, "quick": False, "tree": cur_tree,
                                  "fp": code_fp(store, cur_tree), "by_done": t["id"]}
         notes += suite_hint(store, paths)
+        for p, why in sorted(_KEPT_OUT.items()):
+            said = "%s %s. sci keeps it out of its snapshots and commits" % (p, why)
+            if all(x["msg"] != said for x in st["review"] + (st.get("review_seen") or [])):
+                add_review(st, None, "secret", said)
+                notes.append(said + ".")
         st["active"] = None
         st["violations"] = []
         drop_refs(repo, t["id"])

@@ -2603,6 +2603,33 @@ class TestSettledByTheHuman(unittest.TestCase):
         self.assertIn("1 of the 2 numbers are nan or inf", out)
 
 
+class TestKeysStayOut(unittest.TestCase):
+    KEY = "ab_sk_" + "0aB1" * 6
+
+    def test_files_with_keys_are_in_no_snapshot_and_no_commit(self):
+        sb = Sandbox(self)
+        sb.write(".env", "TOKEN=%s\n" % self.KEY)
+        sb.write(".env.example", "TOKEN=\n")
+        sb.write("login.txt", "my key is %s\n" % self.KEY)
+        sb.write("notes.txt", "remember the milk\n")
+        sb.init()
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "start")
+        names = sb.git("ls-tree", "-r", "--name-only", "refs/sci/T1/start").split()
+        self.assertEqual([n for n in names if "env" in n or n.endswith(".txt")], [".env.example", "notes.txt"])
+        sb.write("pkg/new.py", "X = 1\n")
+        out = sb.ok("done")
+        self.assertIn("login.txt holds something that looks like a key", out)
+        self.assertIn(".env can hold keys, and git does not ignore it (add it to .gitignore)", out)
+        self.assertNotIn(self.KEY, out + sb.read(".sci/state.json"))
+        self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(), ["pkg/new.py"])
+        blobs = sb.git("cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)").split("\n")
+        self.assertFalse([b for b in blobs if b.startswith("blob") and self.KEY in sb.git("cat-file", "blob", b.split()[1])])
+        sb.ok("task", "add", "two", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "start")
+        self.assertNotRegex(sb.ok("done"), r"login\.txt|\.env")  # said once
+
+
 class TestForgiving(unittest.TestCase):
     def test_calls_that_agents_really_make(self):
         sb = Sandbox(self)
