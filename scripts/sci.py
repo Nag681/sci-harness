@@ -1032,7 +1032,7 @@ SUMMARY_RES = [
 ]
 
 FAILCOUNT_RE = re.compile(r"(\d+)\s+(?:tests?\s+)?(?:failed|failures?|errors?)\b|"
-                          r"\b(?:failures?|errors?|failed)\s*[=:]\s*(\d+)|^fail\s+(\d+)$", re.I)
+                          r"(?<!expected )\b(?:failures?|errors?|failed)\s*[=:]\s*(\d+)|^fail\s+(\d+)$", re.I)
 
 
 def failure_count(lines):
@@ -1118,7 +1118,8 @@ class Run(object):
         self.ok = (rc == 0 and not timed_out)
         self.lines = lines
         self.ran = tests_ran(lines, cmd)
-        self.empty = False  # a task's check that exited 0 although no test ran: set by run_cmd
+        self.empty = False  # a task's check that exited 0 although no test ran (set by run_cmd)
+        self.hidden = 0     # failed tests its output reports although it exited 0 (set by run_cmd)
         self.failing = extract_failures(lines)
         self.summary = extract_summary(lines)
 
@@ -1225,6 +1226,33 @@ def windows_bash():
     return None
 
 
+def shell_words(cmd):
+    """Words and operators of a shell command, or None when its quotes do not match."""
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def bare_cmd(cmd):
+    """`cmd` without a final `| tail -20` (or head, cat, more, less). sci logs everything and shows the end itself, and
+    the pipe would replace the exit code of the tests with its own, which is always 0."""
+    while True:
+        toks = shell_words(cmd) or []
+        at = max([k for k, x in enumerate(toks) if x in ("|", "|&")] or [0])
+        if not at or toks[at + 1:at + 2] not in (["tail"], ["head"], ["cat"], ["more"], ["less"]) or not all(
+                re.match(r"-|\d", x) for x in toks[at + 2:]):
+            return cmd
+        cmd = cmd[:cmd.rindex("|")].rstrip()
+
+
+# Pipe stages that may close the pipe early: `pipefail` would then report the program before them as killed.
+EARLY_QUIT_RE = re.compile(r"\|&?\s*(?:head\b|e?grep\s(?:[^|]*\s)?(?:-\w*[qm]|--quiet|--max-count)|sed\s[^|]*q\b|"
+                           r"awk\s[^|]*\bexit\b)")
+
+
 def shell_argv(cfg, cmd):
     """(args, use_shell) for subprocess to run a command string. POSIX: bash -c (else sh). Windows: Git Bash -c,
     else cmd.exe. The `shell` config key overrides: a POSIX shell path, "cmd", "powershell" or "pwsh"."""
@@ -1238,9 +1266,10 @@ def shell_argv(cfg, cmd):
         return [want, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc], False
     if want:
         return [want, "-c", cmd], False
-    if WINDOWS:
-        return [windows_bash(), "-c", cmd], False
-    return [shutil.which("bash") or "/bin/sh", "-c", cmd], False
+    bash = windows_bash() if WINDOWS else shutil.which("bash")
+    if bash and "|" in cmd and not EARLY_QUIT_RE.search(cmd):
+        return [bash, "-o", "pipefail", "-c", cmd], False  # a failing test must not hide behind `| grep ...`
+    return [bash or "/bin/sh", "-c", cmd], False
 
 
 def shell_label(cfg):
@@ -1323,6 +1352,9 @@ def next_run_number(store):
 def run_cmd(store, cmd, kind, task_id=None, timeout=900):
     """Run a shell command from the repo root; full output goes to .sci/runs/, never to the screen."""
     cfg, repo = store.cfg, store.repo
+    judged = kind in ("check", "verify", "regress", "baseline", "build")
+    if judged:
+        cmd = bare_cmd(cmd)
     n = next_run_number(store)
     runs = repo.dir / "runs"
     runs.mkdir(parents=True, exist_ok=True)
@@ -1369,6 +1401,8 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
     r = Run(n, cmd, rc, secs, log, timed_out, read_log_lines(log))
     if r.ok and r.ran and r.ran[0] == 0 and kind in ("check", "verify"):
         r.ok, r.empty = False, True
+    elif r.ok and judged and failure_count(r.lines):
+        r.ok, r.hidden = False, failure_count(r.lines)
     return r
 
 
@@ -1386,6 +1420,11 @@ def report_run(repo, cfg, r, label, quiet_pass=False):
     out = [head, "  $ " + trunc(r.cmd, 220)]
     if r.empty:
         out.append("  " + empty_text(r))
+    if r.hidden:
+        out.append("  EXIT 0 HIDES A FAILURE: the output reports %d failed test(s), but something after the tests "
+                   "(`|| true`, `; echo ...`, a script without `set -e`) replaced their exit code. sci counts this as "
+                   "FAIL. Give sci the bare test command: .sci/sci task amend <ID> --verify \"...\" --reason \"...\""
+                   % r.hidden)
     if r.summary:
         out.append("  summary: " + " | ".join(trunc(s, 120) for s in r.summary))
     if r.ok and quiet_pass:
@@ -4146,6 +4185,12 @@ WHOLE_SUITE_RE = re.compile(r"^\s*(?:(?:\S*python(?:3[\d.]*)?(?:\.exe)?|py(?:\s+
                             r"^\s*(?:make\s+(?:test|check)|npm\s+test.*|cargo\s+test(?:\s+-q)?|go\s+test\s+\./\.\.\.)\s*$")
 
 
+def print_trimmed(cmd):
+    if bare_cmd(cmd.strip()) != cmd.strip():
+        print("  note: saved without the final `| tail`: sci logs everything and shows the end, and a pipe hides the exit "
+              "code of the tests.")
+
+
 def cmd_task_add(args):
     store = load_store()
     st, cfg = store.st, store.cfg
@@ -4163,7 +4208,7 @@ def cmd_task_add(args):
     with locked(store) as (st, cfg):
         tid = "T%d" % st["next_task"]
         st["next_task"] += 1
-        t = {"id": tid, "title": title.strip(), "verify": args.verify.strip(), "scope": split_scope(args.scope),
+        t = {"id": tid, "title": title.strip(), "verify": bare_cmd(args.verify.strip()), "scope": split_scope(args.scope),
              "invariants": [s.strip() for s in args.inv or []], "deps": deps, "status": "todo",
              "why": (args.why or "").strip(), "created": now_iso()}
         t["spec_hash"] = spec_hash(t)
@@ -4171,6 +4216,7 @@ def cmd_task_add(args):
         store.log("TASK_ADD", task=tid, msg=title, spec_hash=t["spec_hash"], verify=t["verify"])
         store.save()
     print("Added %s: %s" % (tid, title))
+    print_trimmed(args.verify)
     if WHOLE_SUITE_RE.match(args.verify) or args.verify.strip() == (cfg.get("test_cmd") or "").strip():
         print("  WARNING: --verify runs a whole test suite. Target this task's tests (a file or test id) so checks "
               "stay fast and meaningful: .sci/sci task amend %s --verify \"...\" --reason \"narrow\"" % tid)
@@ -4343,6 +4389,7 @@ def cmd_task_amend(args):
             changes.append("title")
             t["title"] = args.title
         if args.verify:
+            args.verify, given = bare_cmd(args.verify.strip()), args.verify
             changes.append("verify: %s -> %s" % (t["verify"], args.verify))
             t["verify"] = args.verify
         if args.inv:
@@ -4379,6 +4426,8 @@ def cmd_task_amend(args):
         store.log("TASK_AMEND", task=t["id"], msg=args.reason, changes=changes, spec_hash=t["spec_hash"])
         store.save()
     print("Amended %s: %s" % (t["id"], "; ".join(changes)))
+    if args.verify:
+        print_trimmed(given)
     out(notes)
     footer(store)
     return 0

@@ -2755,6 +2755,49 @@ class TestEmptyChecks(unittest.TestCase):
         self.assertIsNone(t["last_green_tree"])
 
 
+class TestHiddenExitCodes(unittest.TestCase):
+    """The exit code of a check must be the one of its tests, whatever the command puts after them."""
+
+    def test_bare_cmd_drops_only_a_final_pipe_that_shortens_output(self):
+        for cmd, want in (("cargo test -q | tail -5", "cargo test -q"), ("cargo test 2>&1 | tail -n 20", "cargo test 2>&1"),
+                          ("pytest -q |& head -40", "pytest -q"), ("a && b | cat | tail -3", "a && b"),
+                          ("make test | less", "make test")):
+            self.assertEqual(sci.bare_cmd(cmd), want)
+        for cmd in ("pytest -q", "./run | grep -c ok", "cat a | tail -3 results.txt", "bash -c 'x | tail -3'", "a | tee log",
+                    "x || true", "tail -3 log", "echo 'a | tail -3'", "pytest \"unbalanced | tail -3"):
+            self.assertEqual(sci.bare_cmd(cmd), cmd)
+
+    def test_pipefail_unless_a_stage_may_close_the_pipe(self):
+        bash = sci.windows_bash() if WINDOWS else shutil.which("bash")
+        for cmd, on in (("cargo test | grep -v warning", True), ("x | tee log", True), ("x | grep -q ok", False),
+                        ("x | grep -m1 ok", False), ("x | head -3 | wc -l", False), ("x | egrep -iq ok", False),
+                        ("a || b", True), ("x", False)):
+            self.assertEqual("pipefail" in sci.shell_argv({}, cmd)[0], on and bool(bash), cmd)
+
+    def test_a_failing_test_behind_a_pipe_or_true_fails(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("tests/test_bad.py", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                                      "        self.assertEqual(1, 2)\n")
+        run = "%s tests.test_bad -q" % UT
+        out = sb.ok("task", "add", "piped", "--verify", run + " 2>&1 | tail -3", "--scope", "tests")
+        self.assertIn("saved without the final `| tail`", out)
+        self.assertEqual(sb.state()["tasks"][0]["verify"], run + " 2>&1")
+        sb.ok("task", "start")
+        self.assertIn("FAIL check T1: exit 1", sb.sci("check")[1])
+        for hide in (" || true", "; echo done"):
+            sb.ok("task", "amend", "T1", "--verify", run + hide, "--reason", "try to hide it")
+            rc, out = sb.sci("check")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("EXIT 0 HIDES A FAILURE: the output reports 1 failed test(s)", out)
+            self.assertIn("failing (1): tests.test_bad.T.test_a", out)
+
+    def test_expected_failures_hide_nothing(self):
+        self.assertEqual(sci.failure_count(["Ran 3 tests in 0.1s", "OK (expected failures=1)"]) or 0, 0)
+        self.assertEqual(sci.failure_count(["FAILED (failures=2, expected failures=1)"]), 2)
+        self.assertEqual(sci.failure_count(["===== 5 passed, 1 xfailed in 0.02s ====="]) or 0, 0)
+
+
 class TestLockHoles(unittest.TestCase):
     def test_locking_again_does_not_hide_a_changed_test(self):
         sb = Sandbox(self)
