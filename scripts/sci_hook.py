@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Agent-harness hooks for sci: re-anchor the agent after compaction and block destructive git commands.
+"""Agent-harness hooks for sci: give the agent the whole state back after a compaction, keep what the human asked for in
+their own words, and block destructive git commands.
 
 Does nothing unless the workspace repo has an initialized .sci/ (and is not paused), so it is safe to
 install globally. Never fails: on any error it prints the harness's neutral answer and exits 0.
@@ -7,7 +8,8 @@ install globally. Never fails: on any error it prints the harness's neutral answ
   sci_hook.py agy-session-start | agy-pre-invocation | agy-pre-tool | agy-stop      (Antigravity CLI/IDE)
   sci_hook.py claude-session-start | claude-prompt | claude-pre-tool                (Claude Code, Codex CLI)
   sci_hook.py gemini-session-start | gemini-before-agent | gemini-before-tool       (Gemini CLI)
-  sci_hook.py opencode-context | opencode-pre-tool                                   (OpenCode, through
+  sci_hook.py js-compacted | js-brief | js-pre-tool | js-prompts | js-nudge         (pi and OpenCode, through
+                                                                                     scripts/pi_extension.mjs and
                                                                                      scripts/opencode_plugin.mjs)
   sci_hook.py plain [DIR]                                                           (anything else)
 
@@ -16,8 +18,13 @@ The hook payload (JSON) is read from stdin when present.
 import json
 import os
 import re
+import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+SCI = Path(__file__).resolve().parent / "sci.py"
 
 
 def read_payload():
@@ -67,15 +74,23 @@ def find_root(payload, extra=None):
     return None
 
 
-def own_copy(root, name):
-    """sci's own copy of a state file, from the git directory. Never the one in `.sci/`: a clone or a pull can bring
-    a `.sci/state.json` with any text in it, and these hooks put its text in front of the agent."""
+def own_dir(root):
+    """sci's folder in the git directory, or None."""
     try:
         git = root / ".git"
         if git.is_file():  # a worktree or submodule: `gitdir: <path>`
             m = re.match(r"gitdir:\s*(.+)", git.read_text(encoding="utf-8"))
             git = root / m.group(1).strip()
-        with open(str(git / "sci-backup" / name), encoding="utf-8") as f:
+        return git / "sci-backup"
+    except Exception:
+        return None
+
+
+def own_copy(root, name):
+    """sci's own copy of a state file, from the git directory. Never the one in `.sci/`: a clone or a pull can bring
+    a `.sci/state.json` with any text in it, and these hooks put its text in front of the agent."""
+    try:
+        with open(str(own_dir(root) / name), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else None
     except Exception:
@@ -102,11 +117,151 @@ def briefing(root, st):
             "summarized; trust .sci). Run `.sci/sci resume` before acting.\n%s" % (root, anchor(st)))
 
 
-def standing_briefing(root, st):
-    """The briefing for a system prompt, which every request of the session repeats."""
-    return ("[sci] Long-horizon harness active in %s. The plan and progress live in .sci/ (your memory may be "
-            "summarized; trust .sci). Run `.sci/sci resume` when you start, after any summary or compaction, and "
-            "whenever you are unsure.\n%s" % (root, anchor(st)))
+def after_compaction(root, st):
+    """Everything `resume` prints. An agent that has just lost its context does not know what to ask for, and a small
+    model seldom runs `resume` by itself."""
+    try:
+        p = subprocess.run([sys.executable, str(SCI), "resume"], cwd=str(root), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8,
+                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1"))
+        text = p.stdout.decode("utf-8", "replace").strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    if not text:
+        return briefing(root, st)
+    return ("[sci] This conversation was just summarized. Below is the state of the work in %s as .sci/ holds it; where the "
+            "summary says something else, this is right.\n%s" % (root, text))
+
+
+def remember(root, prompts):
+    """Save what the human typed ([{"text": ..., "t": ...}]) to sci's list of their requests."""
+    sys.dont_write_bytecode = True
+    import sci  # here only: it takes 0.08 s, which a prompt can afford and a tool call cannot
+    repo = sci.Repo(root)
+    for p in prompts:
+        sci.add_request(repo, p.get("text"), "hook", p.get("t"))
+
+
+def requests_file(root):
+    d = own_dir(root)
+    return d / "requests.jsonl" if d else None
+
+
+TYPED_RE = re.compile(r'"(?:type|role)":\s*"(?:user|user_message)"')
+
+
+def typed_prompts(path):
+    """What the human typed in a session, from its transcript (Claude Code or Codex). The first message comes before sci
+    has a plan, so no hook could save it then."""
+    res = []
+    try:
+        with open(str(path), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if not TYPED_RE.search(ln):
+                    continue
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                pl, origin = e.get("payload"), e.get("origin")
+                if isinstance(pl, dict) and pl.get("role") == "user" and pl.get("type") == "message":  # Codex
+                    text = pl.get("content")
+                elif isinstance(pl, dict) and pl.get("type") == "user_message":  # older Codex
+                    text = pl.get("message")
+                elif e.get("type") == "user" and not (
+                        e.get("isMeta") or e.get("isSidechain") or e.get("isCompactSummary")
+                        or (isinstance(origin, dict) and origin.get("kind") != "human")):  # Claude Code
+                    text = (e.get("message") or {}).get("content")
+                else:
+                    continue
+                if isinstance(text, list):
+                    text = "\n".join(x.get("text") or "" for x in text
+                                     if isinstance(x, dict) and x.get("type") in ("text", "input_text"))
+                # What an agent adds itself comes in tags, or is the text of an instruction file.
+                if isinstance(text, str) and text.strip() and not text.lstrip().startswith(
+                        ("<", "[Request interrupted", "Caveat:", "# AGENTS.md instructions")):
+                    res.append({"text": text, "t": str(e["timestamp"])[:19] + "Z" if e.get("timestamp") else None})
+    except OSError:
+        pass
+    return res
+
+
+def keep_prompt(root, payload):
+    """Save the prompt in `payload`; the first time, also what the human typed earlier in this session."""
+    f = requests_file(root)
+    new = []
+    try:
+        if f and not f.exists() and isinstance(payload.get("transcript_path"), str):
+            new = typed_prompts(Path(payload["transcript_path"]).expanduser())
+        text = payload.get("prompt")
+        if isinstance(text, str) and text not in [p["text"] for p in new[-2:]]:
+            new.append({"text": text})
+        if new:
+            remember(root, new)
+    except Exception:
+        pass  # the agent still gets its briefing
+
+
+def epoch(iso):
+    try:
+        return datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+NO_CODE_RE = re.compile(r"(?:^|/)\.sci/|\.(?:md|rst|txt|log|csv|lock)$", re.I)
+
+
+def changed_since(root, when):
+    """Files (no documents) changed since `when` that git does not ignore, committed meanwhile or not."""
+    def git(*args):
+        p = subprocess.run(["git", "--no-optional-locks", "-c", "core.quotePath=false"] + list(args), cwd=str(root),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        return [x.strip() for x in p.stdout.decode("utf-8", "replace").split("\0")]
+    since = "--since=@%d" % when
+    names = set(git("ls-files", "-z", "-m", "-o", "--exclude-standard") + git("log", since, "--format=", "--name-only", "-z"))
+    res = []
+    for n in names:
+        try:
+            if n and not NO_CODE_RE.search(n) and os.stat(str(root / n)).st_mtime > when:
+                res.append(n)
+        except OSError:
+            pass
+    return sorted(res)
+
+
+def job_running(root):
+    for p in (root / ".sci" / "jobs").glob("*.json"):
+        try:
+            if time.time() - p.stat().st_mtime < 3600 and json.loads(p.read_text(encoding="utf-8")).get("state") != "done":
+                return True
+        except (OSError, ValueError, AttributeError):
+            pass
+    return False
+
+
+def nudge(root, st, calls):
+    """One line for an agent that changed files for `calls` tool calls without a check, or without a task."""
+    tasks = [t for t in st.get("tasks") or [] if isinstance(t, dict)]
+    t = next((x for x in tasks if x.get("id") == st.get("active")), None)
+    if t and t.get("stop"):
+        return ""
+    when = max([epoch((t.get("last_check") or {}).get("t")), epoch(t.get("started"))] if t else
+               [epoch(x.get("done_at")) for x in tasks] + [epoch(st.get("created"))])
+    if time.time() - when < 60 or job_running(root):
+        return ""
+    files = changed_since(root, when)
+    if not files:
+        return ""
+    names = "%d changed file%s (%s)" % (len(files), "s"[:len(files) != 1], ", ".join(files[:3]) + (", ..." if len(files) > 3 else ""))
+    if t:
+        return ("[sci] %d tool calls and %s since the last check of %s. Run `.sci/sci check` now: a mistake is easiest to find "
+                "right after it was made." % (calls, names, t["id"]))
+    done = set(x["id"] for x in tasks if x.get("status") == "done")
+    nxt = next((x for x in tasks if x.get("status") == "todo" and all(d in done for d in x.get("deps") or [])), None)
+    return ("[sci] %s, but no task is active, so nothing checks this work or commits it. %s" % (
+        names, "`.sci/sci task start` (%s: %s)." % (nxt["id"], str(nxt.get("title"))[:60]) if nxt else
+        '`.sci/sci task add "<what>" --verify "<cmd>" --scope <path>`, then `.sci/sci task start`.'))
 
 
 QUOTED_RE = re.compile(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'')
@@ -276,7 +431,7 @@ def main(argv):
         except Exception:
             pass
     payload = read_payload()
-    json_neutral = mode.startswith(("agy-", "gemini-", "opencode-"))  # these expect a JSON object on stdout
+    json_neutral = mode.startswith(("agy-", "gemini-", "js-"))  # these expect a JSON object on stdout
     try:
         root, st = active_state(payload, extra)
         if mode == "plain":
@@ -298,9 +453,16 @@ def main(argv):
         elif mode == "agy-stop":
             res = stop_decision(root, st, payload) if st else {}
         elif mode == "claude-session-start":
-            res = context("SessionStart", briefing(root, st)) if st else None
+            res = None
+            if st and payload.get("source") == "compact":
+                keep_prompt(root, dict(payload, prompt=None))
+                res = context("SessionStart", after_compaction(root, st))
+            elif st:
+                res = context("SessionStart", briefing(root, st))
         elif mode == "claude-prompt":
             res = context("UserPromptSubmit", anchor(st)) if st else None
+            if st:
+                keep_prompt(root, payload)
         elif mode == "claude-pre-tool":
             reason = destructive_reason(tool_command(payload)) if st else None
             res = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -309,14 +471,26 @@ def main(argv):
             res = context("SessionStart", briefing(root, st)) if st else {}
         elif mode == "gemini-before-agent":
             res = context("BeforeAgent", anchor(st)) if st else {}
+            if st:
+                keep_prompt(root, {"prompt": payload.get("prompt")})
         elif mode == "gemini-before-tool":
             reason = destructive_reason(tool_command(payload)) if st else None
             res = {"decision": "deny", "reason": DENY_TEXT % reason} if reason else {}
-        elif mode == "opencode-context":
-            res = {"system": standing_briefing(root, st)} if st else {}
-        elif mode == "opencode-pre-tool":
+        elif mode == "js-compacted":
+            res = {"text": after_compaction(root, st)} if st else {}
+        elif mode == "js-brief":
+            res = {"text": briefing(root, st)} if st else {}
+        elif mode == "js-pre-tool":
             reason = destructive_reason(tool_command(payload)) if st else None
             res = {"deny": DENY_TEXT % reason} if reason else {}
+        elif mode == "js-prompts":
+            res = {}
+            if st:
+                f = requests_file(root)
+                remember(root, (payload.get("before") or [] if f and not f.exists() else []) + (payload.get("prompts") or []))
+        elif mode == "js-nudge":
+            text = nudge(root, st, int(payload.get("calls") or 0)) if st else ""
+            res = {"text": text} if text else {}
         else:
             res = {} if json_neutral else None
         if res is not None:

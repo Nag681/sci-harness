@@ -699,6 +699,7 @@ class Store:
         st["updated"] = now_iso()
         st["version"] = VERSION
         live_ok = still_verified(self, live_tree) if live_tree else None
+        st["asked"] = requests_path(self.repo).exists()
         st["next"] = compute_next(st, self.cfg, live_tree, live_ok, running_job(self.repo))
         st["anchor"] = anchor_block(st)
         self.repo.dir.mkdir(parents=True, exist_ok=True)
@@ -713,7 +714,7 @@ class Store:
             atomic_write(self.repo.backup_dir / "config.json", cfg_text)
         except OSError:
             pass
-        atomic_write(self.repo.dir / "HANDOFF.md", render_handoff(st, self.cfg))
+        atomic_write(self.repo.dir / "HANDOFF.md", render_handoff(st, self.cfg, request_lines(self.repo, st, 6000)))
 
     def log(self, ev, task=None, msg="", **data):
         rec = {"t": now_iso(), "ev": ev}
@@ -3263,6 +3264,11 @@ def blame_tasks(covered, failures):
 
 # --------------------------------------------------------------------------- next step / anchor / handoff
 
+# A quoted heredoc: in double quotes the shell would run a `$(...)` or a backtick of the message.
+SAVE_REQUEST = ('.sci/sci request "<their message>"' if WINDOWS else
+                ".sci/sci request - <<'EOF' (next lines: their message, then a line EOF).")
+
+
 def finish_text(t):
     return ("Check passes. If %s is complete: `.sci/sci done -m \"<type>: <summary>\"` (it locks the tests, runs the full "
             "verify, commits and starts the next task). If not: the next small step, then `.sci/sci check`." % t["id"])
@@ -3277,6 +3283,9 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
     if not st.get("objective"):
         return 'Set the objective: .sci/sci objective "<one-line goal>"'
     tasks = st["tasks"]
+    if not tasks and st.get("asked") is False:
+        return ("Save what the human asked for, word for word: a summary of this conversation will drop parts of it. "
+                + SAVE_REQUEST + " Then plan the tasks.")
     if not tasks:
         nxt = ('Plan: explore (.sci/sci map, .sci/sci find <symbol>), then add 3-12 small tasks: '
                '.sci/sci task add "<title>" --verify "<cmd>" --scope <path>')
@@ -3339,8 +3348,9 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         if (lv.get("ok") and not lv.get("quick") and not lv.get("task")
                 and (lv.get("t") or "") >= max(x.get("done_at") or "" for x in tasks)
                 and (live_tree is None or lv.get("tree") in (None, live_tree) or live_ok)):
-            return ("All tasks done and the final verify passed. Run `.sci/sci report` and give the human the report, "
-                    "including every NEEDS YOUR REVIEW item.")
+            return ("All tasks done and the final verify passed. Is everything done that the human asked for "
+                    "(`.sci/sci request`)? If not: `.sci/sci task add`. If so: `.sci/sci report`, and give the human the "
+                    "report with every NEEDS YOUR REVIEW item.")
         return "All tasks done. Run `.sci/sci verify` (final regression), then report to the human with `.sci/sci report`."
     blocked = [x for x in tasks if x["status"] == "blocked"]
     if blocked:
@@ -3393,15 +3403,132 @@ def anchor_line(st):
     return "[sci] no active task | NEXT: " + trunc(st.get("next", ""), 260)
 
 
+# What the human asked for, in their own words. A summary drops rules first ("run the linter before each commit", "leave
+# the old API alone"), and a plan holds only what the agent made of them. Kept in the git directory, one JSON object per line: a hook
+# appends to it without touching the plan.
+REQUEST_MAX = 8000
+ROUTINE_RE = re.compile(
+    r"(?i)^(?:(?:ok(?:ay)?|yes|yep|yeah|no|nope|y|n|sure|fine|good|great|nice|cool|perfect|thanks?|thank you|please|pls|now|"
+    r"and|then|so|go(?: on| ahead)?|continue|carry on|keep going|proceed|resume|next|done|hi|hello|hey|(?:from )?where "
+    r"(?:you|we) left(?: off)?|with (?:it|that)|(?:the|your) (?:work|task|plan)|progress|status|update|cd|ls|test)[\s,.!?;:-]*)+$|"
+    r"^(?:how (?:much|many|long|far)|what(?:'s| is) (?:the |your )?(?:progress|status|next)|does it|is it|are you|did (?:it|you))"
+    r"\b[^.!\n]*\?+$|^<(?:skill|command|task|system|local|environment)[\w-]*[ >]")
+RULE_RE = re.compile(r"(?i)\b(?:do not|don'?t|never|must|only|always|without|make sure|ensure|avoid|should(?:n'?t)?|no need|"
+                     r"instead of|exactly|keep|not? (?:allowed|excuses)|have to|absolutely)\b")
+
+
+def requests_path(repo):
+    return repo.backup_dir / "requests.jsonl"
+
+
+def add_request(repo, text, src, t=None):
+    """Save a message of the human. False for one that asks for nothing new ("continue", "progress?")."""
+    text = SECRET_RE.sub("<key removed>", (text or "").replace("\r\n", "\n")).strip()
+    if ROUTINE_RE.match(re.sub(r"(?:^|\s)/[\w:-]+(?=\s|$)", " ", text).strip() or "ok"):
+        return False
+    rec = {"t": t or now_iso(), "src": src, "text": text}
+    if len(text) > REQUEST_MAX:
+        rec["n"] = len(text)
+        rec["text"] = "%s\n[... %d characters left out ...]\n%s" % (text[:6000], len(text) - 7500, text[-1500:])
+    path = requests_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return True
+
+
+def load_requests(repo):
+    """[{id, t, last, times, src, text}], in the order they were first said. A message said again counts up; the
+    agent's copy of a message that a hook saved, or a part of it, is left out."""
+    res, seen = [], {}
+    for ln in (read_text(requests_path(repo)) or "").splitlines():
+        try:
+            rec = json.loads(ln)
+            key = " ".join(re.findall(r"\w+", rec["text"].lower())) or rec["text"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        q = seen.get(key) or next((x for k, x in seen.items() if rec.get("src") != x["src"] and len(key) > 20
+                                   and (key in k or k in key)), None)
+        if q is None:
+            seen[key] = q = {"id": "R%d" % (len(res) + 1), "t": rec.get("t") or "", "times": 0, "src": rec.get("src"),
+                             "text": rec["text"], "n": rec.get("n") or len(rec["text"])}
+            res.append(q)
+        elif rec.get("src") == "hook" and q["src"] != "hook":
+            q.update(src="hook", text=rec["text"], n=rec.get("n") or len(rec["text"]))
+            seen[key] = q
+            continue
+        elif rec.get("src") != q["src"]:
+            continue
+        q["times"] += 1
+        q["last"] = rec.get("t") or ""
+    return res
+
+
+def digest(text, width):
+    """`text` in about `width` characters: how it starts, then its sentences that state a rule."""
+    flat = " ".join(text.split())
+    if len(flat) <= width:
+        return flat
+    parts = [" ".join(p.split()) for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if p.strip()]
+    keep, used = set(), 0
+    for rules in (False, True):
+        for i, p in enumerate(parts):
+            if i in keep or (rules and not RULE_RE.search(p)):
+                continue
+            if used + len(p) > (width if rules else width * 2 // 5):
+                if rules:
+                    continue
+                break
+            keep.add(i)
+            used += len(p) + 1
+    if not keep:
+        return trunc(flat, width)
+    L, last = [], -1
+    for i in sorted(keep):
+        L += (["..."] if i != last + 1 else []) + [parts[i]]
+        last = i
+    return " ".join(L + (["..."] if last != len(parts) - 1 else []))
+
+
+def request_lines(repo, st, budget=2400):
+    """The human's requests for a briefing: the one that began this objective, the newest four, then as many as fit:
+    what they had to say twice and what states a rule first."""
+    reqs = load_requests(repo)
+    if not reqs:
+        return []
+    hist = st.get("objective_history") or []
+    since = hist[-1].get("t") or "" if hist else ""
+    first = ([q for q in reqs if q["t"] <= since] or reqs[:1])[-1]
+
+    def line(q, width):
+        text = digest(q["text"], width)
+        return '  %s [%s%s] "%s"%s' % (q["id"], q["last"][5:10], ", said %d times" % q["times"] if q["times"] > 1 else "", text,
+                                       "" if q["n"] <= width else " (all %d characters: .sci/sci request %s)" % (q["n"], q["id"]))
+    shown = {first["id"]: line(first, 480)}  # at most 20: a list nobody reads helps nobody
+    used = len(shown[first["id"]])
+    new = sorted(reqs, key=lambda x: x["last"], reverse=True)
+    lasting = [q for q in new[4:] if q["times"] > 1 or RULE_RE.search(q["text"])]
+    for q in new[:4] + lasting + new[4:]:
+        ln = line(q, 240)
+        if q["id"] not in shown and used + len(ln) <= budget and len(shown) < 20:
+            shown[q["id"]] = ln
+            used += len(ln)
+    L = ["THE HUMAN ASKED (their own words; what they said last counts most):"]
+    L += [shown[q["id"]] for q in sorted(reqs, key=lambda x: x["last"]) if q["id"] in shown]
+    if len(shown) < len(reqs):
+        L.append("  ... and %d older ones: .sci/sci request" % (len(reqs) - len(shown)))
+    return L
+
+
 def hyps_for(st, tid=None, status=None):
     return [h for h in st["hyps"] if (tid is None or h.get("task") == tid) and (status is None or h["status"] == status)]
 
 
-def render_handoff(st, cfg):
+def render_handoff(st, cfg, asked=()):
     c = task_counts(st)
     L = ["# sci handoff", "",
          "_Generated %s by sci %s. Do not edit; run `.sci/sci resume` for a live briefing._" % (now_iso(), VERSION),
-         "", "**Objective:** " + (st.get("objective") or "(not set)"), "",
+         "", "**Objective:** " + (st.get("objective") or "(not set)"), ""] + (list(asked) + [""] if asked else []) + [
          "**Next:** " + (st.get("next") or ""), "",
          "## Tasks (%d/%d done)" % (c["done"], len(st["tasks"]))]
     mark = {"done": "[x]", "active": "[>]", "blocked": "[!]", "todo": "[ ]"}
@@ -4512,7 +4639,7 @@ def cmd_resume(args):
         L.append("GUARD: " + " | ".join(trunc(fmt_viol(v), 140) for v in st["violations"][:3]))
     if st.get("paused"):
         L.append("PAUSED: the harness is paused.")
-    L += job_lines
+    L += request_lines(repo, st) + job_lines
     L.append("NEXT: " + st["next"])
     out([x for x in L if x is not None])
     return 0
@@ -6182,6 +6309,8 @@ def cmd_done(args):
     if big:
         print("  note: large untracked files remain: " + ", ".join(p for p, _ in big[:5]))
     out(begun)
+    if not left:
+        out(request_lines(repo, store.st))
     footer(store)
     return 0
 
@@ -6437,6 +6566,31 @@ def cmd_hyp(args):
             store.save()
     if msg:
         print(msg)
+    footer(store)
+    return 0
+
+
+def cmd_request(args):
+    store = load_store()
+    repo, words = store.repo, args.text or []
+    if words == ["-"]:
+        words = [sys.stdin.read()]
+    if not words or all(re.match(r"(?i)r\d+$", w) for w in words):
+        reqs = [q for q in load_requests(repo) if not words or q["id"] in [w.upper() for w in words]]
+        for q in reqs:
+            print("%s [%s%s] %s" % (q["id"], q["last"][:10], ", said %d times" % q["times"] if q["times"] > 1 else "",
+                                    q["text"] if words else digest(q["text"], 400)))
+        if not reqs:
+            print("No such request." if words else "Nothing saved yet. Save each message of the human that asks for "
+                  "something: " + SAVE_REQUEST)
+        return 0
+    if not add_request(repo, " ".join(words), "agent"):
+        refuse("This asks for nothing (empty, or a word like \"continue\").",
+               "Save the human's request as they wrote it: " + SAVE_REQUEST)
+    with locked(store):
+        store.log("REQUEST", msg=trunc(" ".join(words), 200))
+        store.save()
+    print("Saved. `.sci/sci resume` shows it from now on, also after a summary.")
     footer(store)
     return 0
 
@@ -6937,12 +7091,16 @@ def cmd_report(args):
     store = load_store()
     st, repo = store.st, store.repo
     c = task_counts(st)
+    asked = load_requests(repo)
     L = ["# .sci/sci report", "", "Objective: " + (st.get("objective") or "(not set)"),
          "Tasks: %d/%d done, %d blocked, %d todo" % (c["done"], len(st["tasks"]), c["blocked"], c["todo"]), ""]
     for t in st["tasks"]:
         L.append("- %s [%s] %s%s" % (t["id"], t["status"], t["title"],
                                      (" (commit %s)" % t["commit"][:10]) if t.get("commit") else
                                      (" -- blocked: " + t.get("block_reason", "")) if t["status"] == "blocked" else ""))
+    if asked:
+        L += ["", "What you asked for (the agent: say for each what was done, and what was not):"] + [
+            '- %s: "%s"' % (q["id"], digest(q["text"], 400)) for q in asked]
     lv = st.get("last_verify")
     if lv:
         L += ["", "Last verify: %s %s%s" % ("PASS" if lv["ok"] else "FAIL", ago(lv["t"]), " (quick)" if lv.get("quick") else "")]
@@ -7017,6 +7175,7 @@ START / RECOVER
   resume                          live briefing + NEXT (run after any compaction or when unsure)
   init --objective "..."          once per repo (from the skill: %s <skill>/scripts/sci.py init)
 PLAN
+  request - <<'EOF'               save what the human asks for, word for word (stdin); alone: list; R3: show one
   objective "..."                 set the overall goal
   task add "title" --verify "cmd" [--scope GLOB]... [--inv "invariant"]... [--dep T1]... [--why "..."]
   task list | task show [ID] | task start [ID]
@@ -7175,6 +7334,9 @@ def build_parser():
     s.add_argument("--all", action="store_true")
     s.add_argument("--revise", action="store_true")
     s.set_defaults(fn=cmd_hyp)
+    s = sub.add_parser("request", aliases=["requests"])
+    s.add_argument("text", nargs="*")
+    s.set_defaults(fn=cmd_request)
     s = sub.add_parser("note")
     s.add_argument("text", nargs="*")
     s.add_argument("--kind")

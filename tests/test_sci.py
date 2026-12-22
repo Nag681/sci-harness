@@ -9,6 +9,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -101,7 +103,7 @@ class Sandbox(object):
         env.update(kw.get("env") or {})
         p = subprocess.run([PY, script] + list(args), cwd=str(kw.get("cwd") or self.root), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                           timeout=kw.get("timeout", 120))
+                           timeout=kw.get("timeout", 120), input=kw.get("stdin", ""))
         return p.returncode, p.stdout
 
     def ok(self, *args, **kw):
@@ -176,7 +178,7 @@ class TestInit(unittest.TestCase):
         self.assertEqual(launcher.count(b"\n"), launcher.count(b"\r\n"))  # batch files need CRLF
         self.assertEqual(sb.git("status", "--porcelain").strip(), "")
         self.assertIn("/.sci/", sb.read(".git/info/exclude"))
-        self.assertIn("NEXT: Plan", out)
+        self.assertIn("NEXT: Save what the human asked for", out)
 
     def test_wrapper_runs_from_subdirectory(self):
         sb = Sandbox(self)
@@ -342,6 +344,58 @@ class TestPlanning(unittest.TestCase):
         self.assertIn("periodic", st["notes"][-1]["text"])
 
 
+class TestRequests(unittest.TestCase):
+    """What the human asked for, in their words: a summary drops it, and a plan holds only what the agent made of it."""
+
+    def test_saved_shown_after_a_summary_and_asked_about_at_the_end(self):
+        sb = Sandbox(self)
+        self.assertIn("NEXT: Save what the human asked for", sb.sci("init", "--objective", "Add rk2")[1])
+        ask = "Add an RK2 integrator.\nDo not touch demo.py. `rm -rf x` and $(date) are only text."
+        out = sb.ok("request", "-", stdin=ask)
+        self.assertIn("NEXT: Plan", out)
+        self.assertIn('R1 [', sb.ok("request"))
+        self.assertIn(ask, sb.ok("request", "r1"))
+        self.assertEqual(sb.sci("request", "ok, continue")[0], 2)
+        self.assertIn('Do not touch demo.py. `rm -rf x` and $(date) are only text."', sb.ok("resume"))
+        self.assertIn("Do not touch demo.py", sb.read(".sci/HANDOFF.md"))
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.write_rk2()
+        out = sb.ok("done", "-m", "feat: rk2")
+        self.assertIn("THE HUMAN ASKED", out)
+        self.assertIn("Is everything done that the human asked for", out)
+        self.assertIn('- R1: "Add an RK2 integrator. Do not touch demo.py.', sb.ok("report"))
+        self.assertNotIn("requests", sb.git("status", "--porcelain", "--ignored"))
+
+    def test_what_is_kept_and_what_is_shown_first(self):
+        repo = types.SimpleNamespace(backup_dir=Path(tempfile.mkdtemp(prefix="sci-req-")))
+        self.addCleanup(shutil.rmtree, str(repo.backup_dir), True)
+        for routine in ("ok", "okay, continue", "resume where you left", "progress?", "/compact", "how much of it is done?",
+                        "yes, go ahead!", "", "<skill name=\"x\">text</skill>"):
+            self.assertFalse(sci.add_request(repo, routine, "hook"), routine)
+        first = "Port the tool to Rust. " + "It has many parts. " * 60 + "The folder old/ is read-only, never edit it. Bye."
+        key = "ghp_" + "aB3dE6fG" * 5
+        said = [first, "run the linter before every commit", "use tabs", "Run the linter before every commit!",
+                "the key is %s" % key] + ["make panel %d blue" % i for i in range(60)]
+        for i, text in enumerate(said):
+            self.assertTrue(sci.add_request(repo, text, "hook", "2026-01-%02dT10:00:00Z" % (i // 3 + 1)), text)
+        sci.add_request(repo, first[:300], "agent")  # the agent's own copy of a part adds nothing
+        reqs = sci.load_requests(repo)
+        self.assertEqual(len(reqs), len(said) - 1)
+        self.assertEqual([(q["id"], q["times"]) for q in reqs[:3]], [("R1", 1), ("R2", 2), ("R3", 1)])
+        self.assertNotIn(key, sci.read_text(sci.requests_path(repo)))
+        text = "\n".join(sci.request_lines(repo, {}))
+        self.assertLess(len(text), 2700)
+        for s in ("Port the tool to Rust.", "never edit it.", "(all %d characters: .sci/sci request R1)" % len(first.strip()),
+                  "said 2 times] \"run the linter", "make panel 59 blue", "older ones: .sci/sci request"):
+            self.assertIn(s, text)
+        self.assertNotIn("make panel 3 blue", text)
+        self.assertEqual(len(text.splitlines()), 22)
+        self.assertLess(text.index("Port the tool"), text.index("panel 59"))
+
+
 class TestLoop(unittest.TestCase):
     def test_full_loop_commits_only_task_files(self):
         sb = Sandbox(self)
@@ -358,7 +412,7 @@ class TestLoop(unittest.TestCase):
         self.assertIn("tests/test_rk2.py", st["protected"])
         self.assertEqual(sb.git("for-each-ref", "refs/sci/T1").strip(), "")
         self.assertTrue((sb.root / "notes_by_human.txt").exists())
-        self.assertIn("final verify passed. Run `.sci/sci report`", st["next"])  # T1's verify was the final one
+        self.assertIn("All tasks done and the final verify passed", st["next"])  # T1's verify was the final one
         self.assertEqual(st["last_verify"]["by_done"], "T1")
         sb.write("pkg/core.py", sb.read("pkg/core.py") + "\nEDITED_AFTER_FINAL_VERIFY = 1\n")
         self.assertIn("All tasks done. Run `.sci/sci verify`", sb.ok("resume"))
@@ -3186,20 +3240,81 @@ class TestHooks(unittest.TestCase):
         for c in good:
             self.assertIsNone(sci_hook.destructive_reason(c), c)
 
-    def test_opencode_modes(self):
+    def js(self, mode, sb, **payload):
+        return json.loads(self.hook("js-" + mode, dict(payload, cwd=str(sb.root))))
+
+    def test_modes_of_the_plugins(self):
         sb = Sandbox(self)
-        sb.init(objective="Ship the parser")
-        root = str(sb.root)
-        deny = json.loads(self.hook("opencode-pre-tool", {"cwd": root, "tool_input": {"command": "git stash"}}))
-        self.assertIn("Blocked by the sci harness: `git stash`", deny["deny"])
-        self.assertEqual(json.loads(self.hook("opencode-pre-tool", {"cwd": root, "tool_input": {"command": "ls"}})), {})
-        brief = json.loads(self.hook("opencode-context", {"cwd": root}))["system"]
-        self.assertIn("Ship the parser", brief)
-        self.assertIn("after any summary or compaction", brief)
-        neutral = tempfile.mkdtemp()
+        sb.init()
+        self.assertIn("git stash", self.js("pre-tool", sb, tool_input={"command": "git stash"})["deny"])
+        self.assertEqual(self.js("pre-tool", sb, tool_input={"command": "ls"}), {})
+        self.assertIn("Add an RK2 integrator", self.js("brief", sb)["text"])
+        neutral = tempfile.mkdtemp(prefix="sci-none-")
         self.addCleanup(shutil.rmtree, neutral, True)
-        for mode in ("opencode-context", "opencode-pre-tool"):
-            self.assertEqual(json.loads(self.hook(mode, {"cwd": neutral, "tool_input": {"command": "git stash"}})), {})
+        for mode in ("js-pre-tool", "js-brief", "js-compacted", "js-prompts", "js-nudge"):
+            payload = {"cwd": neutral, "tool_input": {"command": "git stash"}, "prompts": [{"text": "Add x"}], "calls": 40}
+            self.assertEqual(json.loads(self.hook(mode, payload)), {})
+
+    def test_after_a_compaction_the_agent_gets_everything(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.ok("note", "dt is in ms", "--kind", "units")
+        lines = [
+            {"type": "user", "timestamp": "2026-01-02T03:04:05.123Z", "message": {"role": "user", "content": "Add rk2. Never edit demo.py."}},
+            {"type": "user", "isMeta": True, "message": {"role": "user", "content": "meta"}},
+            {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "This session is continued"}},
+            {"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "job done"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "# AGENTS.md instructions for x"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "Use float64 everywhere"}]}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "ok, continue"}}]
+        log = sb.write("../" + sb.root.name + ".jsonl", "\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+        self.addCleanup(os.unlink, str(log))
+        out = self.hook("claude-session-start", {"cwd": str(sb.root), "source": "compact", "transcript_path": str(log)})
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        for s in ("was just summarized", "ACTIVE T1: Add rk2 integrator", "dt is in ms", '"Add rk2. Never edit demo.py."',
+                  '"Use float64 everywhere"', "NEXT: "):
+            self.assertIn(s, text)
+        self.hook("claude-prompt", {"cwd": str(sb.root), "prompt": "Also add rk4", "transcript_path": str(log)})
+        self.hook("gemini-before-agent", {"cwd": str(sb.root), "prompt": "And a plot"})
+        self.assertEqual([q["text"] for q in sci.load_requests(sci.Repo(sb.root))],
+                         ["Add rk2. Never edit demo.py.", "Use float64 everywhere", "Also add rk4", "And a plot"])
+        self.assertNotIn("ACTIVE T1", self.hook("claude-session-start", {"cwd": str(sb.root), "source": "startup"}))
+        self.assertIn("ACTIVE T1", self.js("compacted", sb)["text"])
+
+    def test_reminder_only_for_files_that_nothing_checked(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "add", "scale", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+
+        def earlier(**kw):  # pretend that the last sci command was ten minutes ago
+            f = sb.root / ".git" / "sci-backup" / "state.json"
+            old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+            f.write_text(re.sub(r'"(t|started|done_at|created)": "20[^"]*"', r'"\1": "%s"' % old, f.read_text()))
+            for p in sb.git("ls-files").split():
+                os.utime(str(sb.root / p), (time.time() - 900,) * 2)
+        self.assertEqual(self.js("nudge", sb, calls=40), {})
+        earlier()
+        sb.write("README.md", "only a document\n")
+        self.assertEqual(self.js("nudge", sb, calls=40), {})
+        sb.write("demo.py", "print(1)\n")
+        line = self.js("nudge", sb, calls=40)["text"]
+        self.assertIn("1 changed file (demo.py), but no task is active", line)
+        self.assertIn("`.sci/sci task start` (T1: Add rk2 integrator)", line)
+        sb.ok("task", "start")
+        earlier()
+        os.utime(str(sb.root / "demo.py"), (time.time() - 900,) * 2)
+        self.assertEqual(self.js("nudge", sb, calls=40), {})
+        sb.write("pkg/core.py", CORE + "\nK = 1\n")
+        sb.git("commit", "-qam", "the agent commits by itself")
+        line = self.js("nudge", sb, calls=80)["text"]
+        self.assertIn("80 tool calls and 1 changed file (pkg/core.py) since the last check of T1. Run `.sci/sci check`", line)
+        self.assertNotIn("\n", line)
 
     def test_windows_shell_deletes_and_file_uris(self):
         for c in ("Remove-Item -Recurse -Force .sci", "rd /s /q .sci", "del .sci\\state.json",

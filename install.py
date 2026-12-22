@@ -115,6 +115,8 @@ AGY_PLUGINS = HOME / ".gemini" / "config" / "plugins"
 GEMINI_SETTINGS = HOME / ".gemini" / "settings.json"
 OPENCODE_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "opencode"
 OPENCODE_PLUGIN = OPENCODE_HOME / "plugins" / ("%s.js" % (NAME or "sci"))  # OpenCode loads every file there
+PI_HOME = Path(os.environ.get("PI_CODING_AGENT_DIR") or HOME / ".pi" / "agent")
+PI_EXTENSION = PI_HOME / "extensions" / ("%s.js" % (NAME or "sci"))  # and pi here
 
 # agent -> (skills directory it reads, how to detect it, hook config kind)
 AGENTS = {
@@ -122,7 +124,7 @@ AGENTS = {
     "codex": (AGENTS_SKILLS, ("codex",), CODEX_HOME, "codex"),
     "gemini": (AGENTS_SKILLS, ("gemini",), None, "gemini"),
     "opencode": (AGENTS_SKILLS, ("opencode",), OPENCODE_HOME, "opencode"),
-    "pi": (AGENTS_SKILLS, ("pi",), HOME / ".pi", None),
+    "pi": (AGENTS_SKILLS, ("pi",), HOME / ".pi", "pi"),
     "antigravity": (None, ("agy", "antigravity"), AGY_PLUGINS, "antigravity"),
 }
 READERS = {CLAUDE_HOME / "skills": "Claude Code, OpenCode", AGENTS_SKILLS: "Gemini CLI, Codex, OpenCode, pi"}
@@ -398,8 +400,8 @@ def hooks_present(agent):
     if kind == "antigravity":
         hj = agy_plugin_dir() / "hooks.json"
         return hj.is_file() and HOOK_TAG in hj.read_text(encoding="utf-8")
-    if kind == "opencode":
-        return opencode_plugin_ours()
+    if kind in PLUGINS:
+        return plugin_ours(kind)
     path = {"claude": CLAUDE_HOME / "settings.json", "codex": CODEX_HOME / "hooks.json",
             "gemini": GEMINI_SETTINGS}.get(kind)
     if path is None:
@@ -540,43 +542,45 @@ def set_agy_hooks(plan, home_dir, on, quiet=False):
 
 # --------------------------------------------------------------------------- commands
 
-# --------------------------------------------------------------------------- opencode plugin
+# --------------------------------------------------------------------------- opencode and pi
 
-OPENCODE_TAG = "opencode_plugin.mjs"  # the module our plugin file imports: marks the file as ours
+# These two have no hook commands, they load modules. Ours is one line that imports the module of the installed copy (so
+# updates reach it) and tells it which Python runs sci_hook.py. The module's name marks the file as ours.
+PLUGINS = {"opencode": ("OpenCode", OPENCODE_PLUGIN, "opencode_plugin.mjs"), "pi": ("pi", PI_EXTENSION, "pi_extension.mjs")}
 
 
-def opencode_plugin_text(home_dir):
-    """OpenCode has no hook commands, only plugins: this one imports scripts/opencode_plugin.mjs from the
-    installed copy (so updates reach it) and tells it which Python runs sci_hook.py."""
-    return ("// sci (Sci-Harness) hooks for OpenCode, written by `install.py --hooks`; `install.py --remove-hooks`\n"
+def plugin_text(kind, home_dir):
+    label, _, module = PLUGINS[kind]
+    path = home_dir / "scripts" / module
+    return ("// sci (Sci-Harness) hooks for %s, written by `install.py --hooks`; `install.py --remove-hooks`\n"
             "// removes this file. The hooks live in the installed skill: %s\n"
             "import sci from %s;\n\nexport default sci(%s);\n"
-            % (tilde(home_dir / "scripts" / OPENCODE_TAG), json.dumps((home_dir / "scripts" / OPENCODE_TAG).as_uri()),
-               json.dumps(python_argv())))
+            % (label, tilde(path), json.dumps(path.as_uri()), json.dumps(python_argv())))
 
 
-def opencode_plugin_ours():
+def plugin_ours(kind):
+    _, path, module = PLUGINS[kind]
     try:
-        return OPENCODE_TAG in OPENCODE_PLUGIN.read_text(encoding="utf-8")
+        return module in path.read_text(encoding="utf-8")
     except (OSError, ValueError):
         return False
 
 
-def set_opencode_hooks(plan, home_dir, on):
-    p = OPENCODE_PLUGIN
+def set_plugin(plan, kind, home_dir, on):
+    label, p, _ = PLUGINS[kind]
     if on:
-        if p.exists() and not opencode_plugin_ours():
-            plan.say("  SKIPPED: %s exists and is not ours; OpenCode hooks not added" % tilde(p))
+        if p.exists() and not plugin_ours(kind):
+            plan.say("  SKIPPED: %s exists and is not ours; %s hooks not added" % (tilde(p), label))
             return
-        text = opencode_plugin_text(home_dir)
+        text = plugin_text(kind, home_dir)
         if not plan.dry and (not p.exists() or p.read_text(encoding="utf-8") != text):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
-        plan.say("  OpenCode hooks on: %s" % tilde(p))
-    elif opencode_plugin_ours():
+        plan.say("  %s hooks on: %s" % (label, tilde(p)))
+    elif plugin_ours(kind):
         if not plan.dry:
             p.unlink()
-        plan.say("  OpenCode hooks off: removed %s" % tilde(p))
+        plan.say("  %s hooks off: removed %s" % (label, tilde(p)))
 
 
 def chosen_agents(args):
@@ -603,8 +607,8 @@ def apply_hooks(plan, home_dir, agents, on):
             set_hooks(plan, GEMINI_SETTINGS, gemini_hooks(home_dir), "Gemini CLI", on)
         elif kind == "antigravity":
             set_agy_hooks(plan, home_dir, on)
-        elif kind == "opencode":
-            set_opencode_hooks(plan, home_dir, on)
+        elif kind in PLUGINS:
+            set_plugin(plan, kind, home_dir, on)
 
 
 def cmd_install(args, prefix, home_dir):
@@ -737,7 +741,8 @@ def cmd_status(args, prefix, home_dir):
         if label == "Codex" and n and not codex_hooks_enabled():
             extra = "  (turned off: config.toml has [features] hooks = false)"
         print("  %-12s %-34s %s%s" % (label, tilde(path), ("on (%d handlers)" % n) if n else "off", extra))
-    print("  %-12s %-34s %s" % ("OpenCode", tilde(OPENCODE_PLUGIN), "on (plugin)" if opencode_plugin_ours() else "off"))
+    for kind, (label, path, _) in PLUGINS.items():
+        print("  %-12s %-34s %s" % (label, tilde(path), "on (plugin)" if plugin_ours(kind) else "off"))
     print("detected agents: " + (", ".join(a for a in AGENTS if detected(a)) or "none"))
     return 0
 

@@ -179,15 +179,19 @@ class TestInstall(unittest.TestCase):
                     ".local/share/agent-skills/" + NAME):
             self.assertFalse(os.path.lexists(str(h.p(rel))), rel)
 
-    def test_opencode_hooks_are_a_plugin_file_that_imports_the_installed_copy(self):
-        h = Home(self, agents=("opencode",))
-        plugin = h.p(".config/opencode/plugins/%s.js" % NAME)
+    def test_opencode_and_pi_hooks_are_a_file_that_imports_the_installed_copy(self):
+        self.plugin_file("opencode", ".config/opencode/plugins/%s.js" % NAME, "opencode_plugin.mjs")
+        self.plugin_file("pi", ".pi/agent/extensions/%s.js" % NAME, "pi_extension.mjs")
+
+    def plugin_file(self, agent, path, module):
+        h = Home(self, agents=(agent,))
+        plugin = h.p(path)
         h.run()
         self.assertFalse(plugin.exists())  # no hooks unless asked for
         h.run("--hooks")
         text = plugin.read_text(encoding="utf-8")
-        module = h.p(".local/share/agent-skills/%s/scripts/opencode_plugin.mjs" % NAME)
-        self.assertTrue(module.is_file())
+        module = h.p(".local/share/agent-skills/%s/scripts/%s" % (NAME, module))
+        self.assertTrue(module.is_file() and module.with_name("hook_client.mjs").is_file())
         self.assertIn("import sci from %s;" % json.dumps(module.as_uri()), text)
         argv = json.loads(re.search(r"export default sci\((.*)\);", text).group(1))
         self.assertTrue(Path(argv[0]).is_absolute(), argv)  # OpenCode's service may not have the terminal's PATH
