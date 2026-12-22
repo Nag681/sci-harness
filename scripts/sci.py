@@ -300,7 +300,7 @@ class Repo:
         """Why `.sci/` was not made by sci in this clone, or None. A clone, a pull or an unpacked archive can bring a
         `.sci/` with any content: a program named sci, commands sci would run, text for the agent. None of that can
         reach `.git/`, where sci keeps its own copy of the plan."""
-        if not any((self.dir / n).exists() for n in ("sci", "sci.py", "sci.cmd", "state.json", "config.json")):
+        if not any((self.dir / n).exists() for n in ("sci", "sci.py", "sci.cmd", "run.py", "state.json", "config.json")):
             return None
         own, kept = read_text(self.dir / "state.json"), read_text(self.backup_dir / "state.json")
         if own is not None and own == kept:
@@ -3864,7 +3864,7 @@ def start_job(repo, argv, label):
         json.dump({"n": n, "argv": argv, "label": label, "state": "starting", "t": now_iso(), "t0": time.time()}, f)
     open(str(job_path(repo, n, "out")), "wb").close()
     try:
-        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_spawn", str(n)] + argv,
+        p = subprocess.Popen(self_cmd() + ["_spawn", str(n)] + argv,
                              cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, **detach_kwargs())
         if p.wait(timeout=60) != 0:
@@ -3879,7 +3879,7 @@ def spawn_worker(n, argv):
     """Runs in a short-lived middle process, so the worker is not a child of the command that waits for it: a shell
     tool that kills that command's process tree on a timeout cannot reach the worker."""
     repo = Repo(find_root())
-    args = [sys.executable, str(Path(__file__).resolve()), "_job", str(n)] + argv
+    args = self_cmd() + ["_job", str(n)] + argv
     with open(str(job_path(repo, n, "out")), "ab") as f:
         kw = dict(cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
         try:
@@ -4193,10 +4193,14 @@ def update_project_copy(repo):
     text = read_text(dst) or ""
     m = re.search(r'(?m)^VERSION = "([\w.]+)"', text[:8192])
     have = m.group(1) if m else ""
-    if text == read_text(Path(__file__).resolve()) and read_text(repo.dir / "sci") == SCI_WRAPPER:
+    brought = git(repo.root, ["ls-files", "-z", "--"] + [
+        SD + "/" + n for n in ("sci.py", "sci", "sci.cmd", "run.py", "__pycache__")], check=False).stdout
+    if brought:
+        shutil.rmtree(str(repo.dir / "__pycache__"), ignore_errors=True)
+    if text == read_text(Path(__file__).resolve()) and read_text(repo.dir / "sci") == SCI_WRAPPER and (
+            read_text(repo.dir / "run.py") == SCI_STARTER):
         return None
-    if version_key(have) > version_key(VERSION) and not git(
-            repo.root, ["ls-files", "-z", "--"] + [SD + "/" + n for n in ("sci.py", "sci", "sci.cmd")], check=False).stdout:
+    if version_key(have) > version_key(VERSION) and not brought:
         return None
     vendor_self(repo)
     return have or "?"
@@ -4208,10 +4212,10 @@ SCI_WRAPPER = """#!/bin/sh
 d=$(dirname "$0")
 for py in python3 python; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
-    exec "$py" "$d/sci.py" "$@"
+    exec "$py" "$d/run.py" "$@"
   fi
 done
-if command -v py >/dev/null 2>&1; then exec py -3 "$d/sci.py" "$@"; fi
+if command -v py >/dev/null 2>&1; then exec py -3 "$d/run.py" "$@"; fi
 echo "sci: Python 3.8+ not found (tried python3, python, py -3)" >&2
 exit 127
 """
@@ -4231,11 +4235,31 @@ SCI_CMD_WRAPPER = "\r\n".join([
     "where py >nul 2>nul",
     'if not errorlevel 1 (set "SCI_PY=py" & set "SCI_PY_ARG=-3")',
     ":run",
-    '"%%SCI_PY%%" %%SCI_PY_ARG%% "%%~dp0sci.py" %%* & if not exist "%%~dp0sci.py" (if errorlevel 1 '
+    '"%%SCI_PY%%" %%SCI_PY_ARG%% "%%~dp0run.py" %%* & if not exist "%%~dp0sci.py" (if errorlevel 1 '
     '((goto) 2>nul & cmd /d /c exit 1) else ((goto) 2>nul & cmd /d /c exit 0)) else if errorlevel 130 '
     '(exit /b 130) else if errorlevel 2 (exit /b 2) else if errorlevel 1 (exit /b 1) else if not errorlevel 0 '
     '(exit /b 1) else (exit /b 0)',
     ""])
+
+
+# Python compiles a script anew on every start, which for sci.py takes as long as all the rest of the start. It keeps the
+# compiled form of a module it imports (in .sci/__pycache__, whatever the user's setting for their own code is).
+SCI_STARTER = """# sci starter (generated): python3 .sci/run.py COMMAND
+import sys
+
+keep, sys.dont_write_bytecode = sys.dont_write_bytecode, False
+import sci  # noqa: E402
+
+sys.dont_write_bytecode = keep
+sys.exit(sci.main())
+"""
+
+
+def self_cmd():
+    """The command that starts this tool again."""
+    here = Path(__file__).resolve()
+    run = here.with_name("run.py")
+    return [sys.executable, str(run if here.parent.name == SD and run.exists() else here)]
 
 
 def vendor_self(repo):
@@ -4246,6 +4270,10 @@ def vendor_self(repo):
     same_file = dst.exists() and dst.resolve() == src
     if not same_file and (not dst.exists() or read_text(dst) != read_text(src)):
         shutil.copyfile(str(src), str(dst))
+        shutil.rmtree(str(repo.dir / "__pycache__"), ignore_errors=True)
+        changed = True
+    if read_text(repo.dir / "run.py") != SCI_STARTER:
+        atomic_write(repo.dir / "run.py", SCI_STARTER)
         changed = True
     w = repo.dir / "sci"
     if read_text(w) != SCI_WRAPPER:

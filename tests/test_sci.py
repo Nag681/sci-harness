@@ -94,7 +94,7 @@ class Sandbox(object):
         return (self.root / rel).read_text(encoding="utf-8")
 
     def sci(self, *args, **kw):
-        exe = self.root / ".sci" / "sci.py"
+        exe = self.root / ".sci" / "run.py"
         script = str(exe if exe.exists() and args[0] != "init" else SCI)
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
