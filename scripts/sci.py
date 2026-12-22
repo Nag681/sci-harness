@@ -1381,7 +1381,7 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
             p = None
         rc = 127
         if p is not None:
-            job_update(child=p.pid)
+            job_update(child=p.pid, log=str(log))
             try:
                 rc = p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -3740,8 +3740,9 @@ def job_update(**kw):
         write_job(JOB["repo"], JOB["n"], JOB["data"])
 
 
-def job_step(label, i, n, est):
-    job_update(step=label, step_i=i, step_n=n, step_t=time.time(), step_est=est)
+def job_step(label, i, n, est, rest=None):
+    """What a background job is doing: step `i` of `n`, its estimated seconds and those of the steps after it."""
+    job_update(step=label, step_i=i, step_n=n, step_t=time.time(), step_est=est, rest_est=rest, log=None)
 
 
 def run_lock_busy(repo):
@@ -3800,7 +3801,23 @@ def job_progress(j):
         s += "; now %s%s for %s" % (k, j["step"], fmt_secs(now - float(j.get("step_t") or now)))
         if j.get("step_est"):
             s += ", it took %s last time" % fmt_secs(j["step_est"])
+    if j.get("log"):
+        with contextlib.suppress(OSError):
+            quiet = now - os.path.getmtime(j["log"])
+            last = next((ln.strip() for ln in reversed(read_log_lines(j["log"])) if ln.strip()), "")
+            if last and not last.startswith("$ "):
+                s += "; last output %s ago: %s" % (fmt_secs(quiet), trunc(last, 90))
+            elif quiet >= 30:
+                s += "; no output yet"
     return s
+
+
+def job_left(j):
+    """Estimated seconds until job `j` ends, from what its steps took last time, or None."""
+    if not j.get("step_est") and not j.get("rest_est"):
+        return None
+    ran = time.time() - float(j.get("step_t") or time.time())
+    return max(float(j.get("step_est") or 0) - ran, 5.0) + float(j.get("rest_est") or 0)
 
 
 def busy_text(repo):
@@ -4001,10 +4018,13 @@ def follow_job(repo, n, secs):
                 pull(final=True)
                 return job_interrupted(repo, n, j, seen.get("until"))
             if time.time() >= deadline:
-                print("... still running: %s (%s)" % (j.get("label") or "job %d" % n, job_progress(j)))
-                print("STILL RUNNING in the background. It finishes and records its result even if this session ends. "
-                      "Meanwhile you can read code and use note/hyp/now. Do not edit files until it finishes.")
-                print("[sci] NEXT: `.sci/sci wait` for the result (repeat until it finishes), or `.sci/sci cancel`.")
+                print("STILL RUNNING in the background: %s (%s)." % (j.get("label") or "job %d" % n, job_progress(j)))
+                print("Its result is saved even if this session ends. Meanwhile read code or use note/hyp/now, but do not "
+                      "edit files.")
+                left = job_left(j)
+                print("[sci] %sNEXT: `.sci/sci wait` again until it finishes (it waits %ds; `--secs 500` if your shell tool "
+                      "may run that long). Put no loop, `sleep` or `&` around it. To stop it: `.sci/sci cancel`."
+                      % ("about %s left | " % fmt_secs(left) if left else "", max(int(secs), 1)))
                 return JOB_RUNNING
             time.sleep(delay)
             delay = min(delay * 1.5, 0.5)
@@ -5687,11 +5707,6 @@ def regression_text(st, s):
     return L
 
 
-def fmt_secs(secs):
-    secs = int(round(secs))
-    return "%ds" % secs if secs < 90 else "%d min" % round(secs / 60.0) if secs < 5400 else "%.1f h" % (secs / 3600.0)
-
-
 def cmd_verify(args):
     store = load_store()
     repo = store.repo
@@ -5739,7 +5754,7 @@ def cmd_verify(args):
         if s["cached"]:
             say(["PASS %s: reused (passed on identical code %s)" % (s["label"], ago(s["cached"].get("t")))])
             continue
-        job_step(s["label"], i, len(steps), s["est"])
+        job_step(s["label"], i, len(steps), s["est"], sum(x["est"] or 0 for x in steps[i:] if not x["cached"]))
         if s["kind"] == "golden":
             s_ok, glines, glast[s["name"]], secs = golden_check_one(store, s["name"])
             say(glines)

@@ -1259,7 +1259,8 @@ class TestBackground(unittest.TestCase):
         rc, out = sb.sci("check", "--wait", "1")
         self.assertEqual(rc, sci.JOB_RUNNING, out)
         self.assertIn("STILL RUNNING in the background", out)
-        self.assertIn("NEXT: `.sci/sci wait`", out)
+        self.assertIn("NEXT: `.sci/sci wait` again until it finishes (it waits 1s;", out)
+        self.assertIn("Put no loop, `sleep` or `&` around it.", out)
         out = sb.ok("note", "slow_check.py polls a gate file", "--kind", "code")
         self.assertIn("NEXT: Wait for the running check T1", out)
         sb.ok("hyp", "add", "the gate never opens")
@@ -1280,6 +1281,19 @@ class TestBackground(unittest.TestCase):
         self.assertIn("polls a gate file", json.dumps(st["notes"]))
         self.assertEqual(st["hyps"][0]["text"], "the gate never opens")
         self.assertIn("already finished (exit 0)", sb.ok("wait"))
+
+    def test_progress_says_how_long_is_left_and_what_came_last(self):
+        sb = Sandbox(self)
+        log = sb.write("run.log", "$ make\ncompiling a\ntest area ... ok\n\n")
+        os.utime(str(log), (time.time() - 200, time.time() - 200))
+        j = {"n": 4, "t0": time.time() - 300, "step": "regression T18", "step_i": 3, "step_n": 5,
+             "step_t": time.time() - 240, "step_est": 960.0, "rest_est": 150.0, "log": str(log)}
+        s = sci.job_progress(j)
+        self.assertRegex(s, r"job 4, 5m0\ds so far; now 3/5 regression T18 for 4m0\ds, it took 16m00s last time; "
+                            r"last output 3m2\ds ago: test area \.\.\. ok")
+        self.assertAlmostEqual(sci.job_left(j), 870, delta=5)
+        self.assertIsNone(sci.job_left({"step_t": time.time()}))
+        self.assertAlmostEqual(sci.job_left(dict(j, step_est=60.0)), 155, delta=1)  # it takes longer than last time
 
     def test_edits_while_a_check_runs_void_its_result(self):
         sb = Sandbox(self)
@@ -2962,7 +2976,7 @@ class TestVerifyCost(unittest.TestCase):
             if k == 4:
                 self.assertIn("PASS regression " + slow, out)  # three tasks went without it
             else:
-                self.assertIn("LATER: regression %s (about 83 min) waits" % slow, out)
+                self.assertIn("LATER: regression %s (about 1h23m) waits" % slow, out)
             out = sb.ok("done", "-m", "feat: step %d" % k)
         self.assertIn("(%s later)" % slow, sb.git("log", "-1", "--format=%B"))
         self.assertIn("NEXT: All tasks done. Run `.sci/sci verify`", out)
