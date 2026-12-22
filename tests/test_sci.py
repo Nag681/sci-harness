@@ -1780,6 +1780,27 @@ class TestUnits(unittest.TestCase):
                              ("cargo test -q geo::tests::x", ["src/geo/mod.rs"])]:
             self.assertEqual(sci.rust_lock_candidates(repo, sci.DEFAULT_CONFIG, {"verify": verify}, []), want, verify)
 
+    def test_in_a_workspace_only_the_tests_of_the_named_crate_are_locked(self):
+        sb = Sandbox(self)
+        sb.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        for c in ("one", "two"):
+            sb.write("crates/%s/Cargo.toml" % c, '[package]\nname = "app-%s"\nversion = "0.1.0"\n' % c)
+            sb.write("crates/%s/src/lib.rs" % c, RUST_LIB)
+            sb.write("crates/%s/tests/api.rs" % c, "#[test]\nfn a() {}\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "workspace")
+        repo, old = sci.Repo(sb.root), sci._ROOT[:]
+        sci._ROOT[:] = [sb.root]
+        try:
+            for verify, want in [("cargo test -p app-two --test api", ["crates/two/tests/api.rs"]),
+                                 ("cd crates/one && cargo test --test api", ["crates/one/tests/api.rs"]),
+                                 ("cd %s && cargo test -p app-one tests::area" % shq(sb.root), ["crates/one/src/lib.rs"]),
+                                 ("cd crates/two && cargo test tests::area", ["crates/two/src/lib.rs"]),
+                                 ("cargo test --test api", ["crates/one/tests/api.rs", "crates/two/tests/api.rs"])]:
+                self.assertEqual(sci.rust_lock_candidates(repo, sci.DEFAULT_CONFIG, {"verify": verify}, []), want, verify)
+        finally:
+            sci._ROOT[:] = old
+
     def test_data_files_named_like_tests_are_not_tests(self):
         cfg = sci.DEFAULT_CONFIG
         for p, want in [("test_output.json", False), ("results/test_run.log", False), ("tests/data/x.json", True),
@@ -2580,6 +2601,79 @@ class TestSettledByTheHuman(unittest.TestCase):
         self.assertEqual(sb.read(".sci/golden/euler.json"), kept)
         out = sb.ok("golden", "add", "bad", "--cmd", "echo energy nan 1.5")
         self.assertIn("1 of the 2 numbers are nan or inf", out)
+
+
+class TestForgiving(unittest.TestCase):
+    def test_calls_that_agents_really_make(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "--name", "one", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "add", "two", "--verify", "true", "--scope", "pkg")
+        out = sb.ok("help", "golden")
+        self.assertIn("golden add NAME", out)
+        self.assertLess(len(out), 700)
+        self.assertEqual(sb.ok("help", "nonsense"), sb.ok("help"))
+        self.assertIn("T1 is todo, and this command works on the active task (none)", sb.sci("check", "T1")[1])
+        sb.ok("task", "start")
+        sb.ok("check", "T1")
+        out = sb.sci("verify", "T2")[1]
+        self.assertIn("REFUSED: T2 is todo, and this command works on the active task (T1).", out)
+        self.assertIn('.sci/sci run "true"', out)
+        self.assertIn("T1 scope: pkg, a.json, b.json", sb.ok("task", "scope", "a.json", "--scope", "b.json"))
+        self.assertIn("T1 scope: pkg, a.json, b.json, c", sb.ok("task", "scope", "T1", "c"))
+        self.assertIn("Amended T1: title", sb.ok("task", "amend", "--title", "first", "--reason", "clearer"))
+        sb.write("pkg/a.py", "")
+        sb.ok("done", "feat: the first one")
+        self.assertIn("feat: the first one [T1]", sb.git("log", "-1", "--format=%s"))
+        self.assertEqual(sb.state()["active"], "T2")
+
+    def test_tests_named_after_cd_or_in_full_are_found(self):
+        sb = Sandbox(self)
+        sb.write("web/tests/test_a.py", "import unittest\n")
+        sb.write("tests/test_b.py", "import unittest\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-qm", "web")
+        sb.init()
+        for cmd, want in (("cd web && %s tests/test_a.py" % UT, "web/tests/test_a.py"),
+                          ("cd web && %s tests.test_a" % UT, "web/tests/test_a.py"),
+                          ("%s %s" % (UT, shq(sb.root / "tests" / "test_b.py")), "tests/test_b.py"),
+                          ("(cd web && true); %s tests/test_b.py" % UT, "tests/test_b.py")):
+            sb.ok("task", "add", "x", "--verify", cmd, "--scope", "pkg")
+            sb.ok("task", "start")
+            self.assertIn("Locked for T%d: %s\n" % (len(sb.state()["tasks"]), want), sb.ok("lock"), cmd)
+            sb.ok("task", "block", "--reason", "next example")
+        sb.ok("task", "add", "x", "--verify", "cd web && %s tests/test_new.py" % UT, "--scope", "pkg")
+        sb.ok("task", "start")
+        self.assertIn("do not exist yet: web/tests/test_new.py", sb.sci("lock")[1])
+
+    def test_resume_lists_the_changed_files_and_sweeps_up(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "start")
+        self.assertIn("changed since it began: nothing yet", sb.ok("resume"))
+        sb.write("pkg/core.py", CORE + "# more\n")
+        old, new = sb.write(".sci/state.json.tmp4711", "{"), sb.write(".sci/state.json.tmp4712", "{")
+        os.utime(str(old), (time.time() - 7200,) * 2)
+        self.assertIn("changed since it began: pkg/core.py\n", sb.ok("resume"))
+        self.assertEqual((old.exists(), new.exists()), (False, True))
+
+    def test_a_suite_that_came_later_is_suggested_once(self):
+        sb = Sandbox(self)
+        shutil.rmtree(str(sb.root / "tests"))
+        sb.git("commit", "-qam", "no tests yet")
+        sb.ok("init", "--objective", "Port it")
+        self.assertEqual(sb.ok("config", "show").count("discover"), 0)
+        for i in range(2):
+            sb.ok("task", "add", "t%d" % i, "--verify", "true", "--scope", "pkg", "--scope", "tests")
+        sb.ok("task", "start")
+        sb.write("package.json", json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"typescript": "5"}}))
+        sb.write("tsconfig.json", "{}")
+        sb.write("tests/a.test.ts", "it('a', () => {});\n")
+        hint = 'To run it before every commit: .sci/sci config set regress_cmd "npx tsc --noEmit && npm test --silent"'
+        self.assertIn(hint, sb.ok("done", "--add", "package.json", "--add", "tsconfig.json"))
+        sb.write("tests/b.test.ts", "it('b', () => {});\n")
+        self.assertNotIn("regress_cmd", sb.ok("done"))
 
 
 class TestFreshStart(unittest.TestCase):

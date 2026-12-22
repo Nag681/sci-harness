@@ -24,6 +24,7 @@ import difflib
 import fnmatch
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -3333,6 +3334,8 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                         '`.sci/sci verify`. Strike %d/3.' % (g, g, t.get("strikes", 0)))
             if g and lc and (lc.get("by_verify") or lc.get("pending_failed")):
                 return "Golden %s is up to date. Run `.sci/sci verify` again." % g
+            if lc is None and not p:
+                return "The tests are locked. Implement in small steps, and run `.sci/sci check` after each."
             if p:
                 return ("Fix the code (not the tests), then `.sci/sci check`; it also reruns what failed the last "
                         "verify (%s). Strike %d/3." % (p["label"], t.get("strikes", 0)))
@@ -3677,6 +3680,32 @@ def golden_check_one(store, name, label_prefix="golden"):
 
 # --------------------------------------------------------------------------- toolchain detection
 
+def type_check(root):
+    """The command that checks the types of a TypeScript project, or "" (none, or the compiler is not a dependency)."""
+    try:
+        pkg = json.loads(read_text(Path(root) / "package.json") or "{}")
+        deps = set(pkg.get("dependencies") or {}) | set(pkg.get("devDependencies") or {})
+        if "typescript" not in deps or not (Path(root) / "tsconfig.json").is_file():
+            return ""
+        name = next((s for s in ("typecheck", "type-check", "check-types") if s in (pkg.get("scripts") or {})), None)
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    return "npm run %s" % name if name else "npx tsc --noEmit"
+
+
+def suite_hint(store, paths):
+    """Said once, when a project that had no test suite at `init` has one now: lines to print."""
+    st, cfg = store.st, store.cfg
+    if cfg.get("regress_cmd") or cfg.get("test_cmd") or st.get("suite_said") or not any(is_test(p, cfg) for p in paths):
+        return []
+    cmd = detect_toolchain(store.repo.root)[0]
+    if not cmd:
+        return []
+    st["suite_said"] = cmd
+    cmd = " && ".join(x for x in (type_check(store.repo.root), cmd) if x)
+    return ["This project has a test suite now. To run it before every commit: .sci/sci config set regress_cmd \"%s\"" % cmd]
+
+
 def detect_toolchain(root):
     root = Path(root)
     notes, cmd = [], ""
@@ -3750,6 +3779,10 @@ def detect_toolchain(root):
             pass
     if has("DESCRIPTION") and (root / "tests").is_dir():
         alts.append("Rscript -e 'devtools::test()'")
+    types = type_check(root)
+    if types:
+        notes.append("TypeScript: the test runner does not check types. A suite that does both: .sci/sci config set "
+                     "regress_cmd \"%s\"" % " && ".join([types] + alts[:1]))
     if not cmd and alts:
         cmd = alts[0]
     if alts:
@@ -4558,11 +4591,21 @@ def installed_newer():
     return (m.group(1), VERSION, str(src)) if version_key(m.group(1)) > version_key(VERSION) else None
 
 
+def remove_leftovers(repo):
+    """Half-written files of commands that were killed more than an hour ago."""
+    for p in itertools.chain(repo.dir.glob("*.tmp[0-9]*"), repo.backup_dir.glob("*.tmp[0-9]*"),
+                             repo.backup_dir.glob("snap.*.index*")):
+        with contextlib.suppress(OSError):
+            if re.search(r"(?:\.tmp\d+|snap\.\d+\.index(?:\.lock)?)\Z", p.name) and time.time() - p.stat().st_mtime > 3600:
+                p.unlink()
+
+
 def cmd_resume(args):
     store = load_store()
     repo = store.repo
     live_tree = None
     updated = update_project_copy(repo)
+    remove_leftovers(repo)
     if updated:
         print("note: updated this project's .sci/sci from %s to %s; the plan is kept." % (updated, VERSION))
     with state_lock(repo, required=False) as held:
@@ -4618,6 +4661,10 @@ def cmd_resume(args):
         L.append("  locked: " + lock_desc(t))
         if t.get("unlocked"):
             L.append("  unlocked for this task (the human reviews them): " + ", ".join(t["unlocked"]))
+        if live_tree and t.get("start_tree"):
+            mine = [p for _, p in tree_changes(repo, t["start_tree"], live_tree)]
+            L.append("  changed since it began: " + (", ".join(mine[:10]) or "nothing yet") + (
+                " (+%d more)" % (len(mine) - 10) if len(mine) > 10 else ""))
         lv = "never"
         if t.get("verified_tree"):
             lv = ("on current files" if live_tree == t["verified_tree"] else
@@ -4681,7 +4728,7 @@ def cmd_objective(args):
 
 WHOLE_SUITE_RE = re.compile(r"^\s*(?:(?:\S*python(?:3[\d.]*)?(?:\.exe)?|py(?:\s+-3[\d.]*)?)\s+-m\s+)?"
                             r"(?:pytest|py\.test)(?:\s+-{1,2}[\w=-]+)*\s*$|"
-                            r"^\s*(?:make\s+(?:test|check)|npm\s+test.*|cargo\s+test(?:\s+-q)?|go\s+test\s+\./\.\.\.)\s*$")
+                            r"^\s*(?:make\s+(?:test|check)|npm\s+test(?:\s+--?s(?:ilent)?)?|cargo\s+test(?:\s+-q)?|go\s+test\s+\./\.\.\.)\s*$")
 
 
 def print_trimmed(cmd):
@@ -4894,10 +4941,11 @@ def cmd_task_unblock(args):
 def cmd_task_amend(args):
     store = load_store()
     if not args.reason or len(args.reason.strip()) < 4:
-        refuse("Amending a task needs --reason.", ".sci/sci task amend %s ... --reason \"<why>\"" % args.id)
+        refuse("Amending a task needs --reason.",
+               ".sci/sci task amend %s ... --reason \"<why>\"" % (args.id or store.st.get("active") or "<ID>"))
     changes = []
     with locked(store) as (st, _):
-        t = need_task(st, args.id)
+        t = need_task(st, args.id) if args.id else require_active(st)
         if args.title:
             changes.append("title")
             t["title"] = args.title
@@ -4957,9 +5005,17 @@ def split_scope(items):
 
 def cmd_task_scope(args):
     store = load_store()
+    globs = split_scope(args.globs + (args.scope or []))
     with locked(store) as (st, _):
         t = require_active(st)
-        added = [s for s in split_scope(args.globs) if s not in t["scope"]]
+        if globs and re.match(r"[Tt]?\d+\Z", globs[0]) and find_task(st, globs[0].upper()):
+            if globs[0].upper() != t["id"]:
+                refuse("`task scope` widens the active task (%s)." % t["id"],
+                       ".sci/sci task amend %s --scope <path> --reason \"<why>\"" % globs[0].upper())
+            globs = globs[1:]
+        if not globs:
+            refuse("Which files?", ".sci/sci task scope <path or glob>...")
+        added = [s for s in globs if s not in t["scope"]]
         t["scope"] += added
         store.log("TASK_SCOPE", task=t["id"], msg=", ".join(added))
         if added and t.get("last_check"):
@@ -5009,21 +5065,28 @@ def lock_candidates(repo, cfg, t, cur_tree):
     missing: files the verify command names that do not exist yet."""
     changed = [p for s_, p in tree_changes(repo, t["start_tree"], cur_tree) if s_ != "D"] if t.get("start_tree") else []
     allowed = tracked_set(repo) | set(changed)
-    cands, missing, prev = [], [], ""
+    cands, missing, prev, folder = [], [], "", "."
     for raw in verify_tokens(t["verify"]):
-        tok, after_cd, prev = raw.split("::")[0].split("[")[0], prev == "cd", raw
-        if not tok or after_cd or tok.startswith("-") or os.path.isabs(tok):
+        tok, after_cd, prev = raw.split("::")[0], prev.lstrip("(") == "cd", raw
+        if after_cd:
+            folder = inside_repo(repo.root, folder, tok.rstrip(";")) or "."
             continue
-        dotted = bool(re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$", tok)) and not (repo.root / tok).exists()
+        if "[" in tok and not (repo.root / folder / tok).exists():
+            tok = tok.split("[")[0]
+        if not tok or tok.startswith("-"):
+            continue
+        if folder != "." and not (repo.root / folder / tok).exists() and (repo.root / tok).exists():
+            folder = "."  # `(cd web && npm test); pytest tests/x.py`: this word is about the repository root again
+        dotted = bool(re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$", tok)) and not (repo.root / folder / tok).exists()
         if dotted:
             parts = tok.split(".")
             for k in range(len(parts), 0, -1):
                 mod = "/".join(parts[:k]) + ".py"
-                if (repo.root / mod).is_file():
+                if (repo.root / folder / mod).is_file():
                     tok = mod
                     break
-        rel = Path(os.path.normpath(tok)).as_posix()
-        if rel == ".." or rel.startswith("../"):
+        rel = inside_repo(repo.root, folder, tok)
+        if rel is None or os.path.isabs(tok) and not (repo.root / rel).exists():
             continue
         p = repo.root / rel
         if p.is_file():
@@ -5037,9 +5100,9 @@ def lock_candidates(repo, cfg, t, cur_tree):
                 inside = [x for x in git(repo.root, ["ls-files", "-z", "--", rel]).stdout.split("\0")
                           if x and is_test(x, cfg)][:60]
             cands += inside
-        elif dotted and (repo.root / tok.split(".")[0]).is_dir():
+        elif dotted and (repo.root / folder / tok.split(".")[0]).is_dir():
             missing.append(tok)
-        elif re.match(r"^[\w.+-]+(?:/[\w.+-]+)+$", rel) or (re.match(r"^[\w.+-]+$", rel) and SRC_EXT_RE.search(rel)):
+        elif re.match(r"^[\w.+-]+(?:/[\w.+-]+)+$", tok) or (re.match(r"^[\w.+-]+$", tok) and SRC_EXT_RE.search(tok)):
             missing.append(rel)
     cands += [c for c in changed if is_test(c, cfg)]
     cands += rust_lock_candidates(repo, cfg, t, changed)
@@ -5092,8 +5155,8 @@ def rust_lock_candidates(repo, cfg, t, changed):
     """Rust files whose tests define a task's acceptance: source files whose inline tests changed in this task,
     integration tests named by `cargo test --test NAME`, and the module files a test-name filter names
     (`cargo test parser::tests::roundtrip` -> src/parser.rs or src/parser/mod.rs)."""
-    words = cmd_words(t.get("verify") or "") or []
-    prog, rest = _runner_word(words)
+    cmd = simple_cmd(t.get("verify") or "")
+    prog, rest = _runner_word(list(cmd.words) if cmd else cmd_words(t.get("verify") or "") or [])
     res = []
     for p in changed:
         if has_inline_tests(p) and not is_test(p, cfg):
@@ -5102,7 +5165,13 @@ def rust_lock_candidates(repo, cfg, t, changed):
                 res.append(p)
     if prog != "cargo" or rest[:1] not in (["test"], ["nextest"]):
         return res
-    files = [x for x in tracked_set(repo) | set(changed) if x.endswith(".rs")]
+    known = tracked_set(repo) | set(changed)
+    crates = cargo_manifests(repo.root, ".", known)
+    # `cd crates/a && cargo test ...` and `cargo test -p a ...` are about that crate only.
+    dirs = [os.path.dirname(crates[n][0]) for n in (cargo_args(rest[1:]) or {}).get("pkgs") or [] if n in crates] or [
+        cmd.dir if cmd and cmd.dir != "." else ""]
+    files = sorted(x for x in known if x.endswith(".rs") and any(not d or x.startswith(d + "/") for d in dirs))
+    root_files = [os.path.join(d, f).replace("\\", "/") for d in dirs for f in ("src/lib.rs", "src/main.rs")]
     filters, i = [], 1
     while i < len(rest):
         w = rest[i]
@@ -5120,7 +5189,7 @@ def rust_lock_candidates(repo, cfg, t, changed):
         mods = parts[:parts.index("tests")] if "tests" in parts else parts[:-1]
         if not mods:
             if parts[:1] == ["tests"]:  # tests::x: the crate root's own tests
-                res += [x for x in files if x in ("src/lib.rs", "src/main.rs")]
+                res += [x for x in files if x in root_files]
             continue
         tail = "/".join(mods)
         res += [x for x in files if x.endswith("/" + tail + ".rs") or x.endswith("/" + tail + "/mod.rs")
@@ -6335,6 +6404,7 @@ def cmd_done(args):
             # the final verify, and running it again would only reuse every step.
             st["last_verify"] = {"t": now_iso(), "ok": True, "task": None, "quick": False, "tree": cur_tree,
                                  "fp": code_fp(store, cur_tree), "by_done": t["id"]}
+        notes += suite_hint(store, paths)
         st["active"] = None
         st["violations"] = []
         drop_refs(repo, t["id"])
@@ -6724,6 +6794,7 @@ def cmd_golden(args):
     store = load_store()
     repo, st, cfg = store.repo, store.st, store.cfg
     a = args.action
+    args.names = ([args.name] if args.name else []) + args.names
     if a == "list":
         if not st["goldens"]:
             print("No goldens. Add one: .sci/sci golden add <name> --cmd \"<command that prints key numbers>\"")
@@ -7276,7 +7347,7 @@ PLAN
   task add "title" --verify "cmd" [--scope GLOB]... [--inv "invariant"]... [--dep T1]... [--why "..."]
   task list | task show [ID] | task start [ID]
   task block ID --reason "question for the human" | task unblock ID [--answer "..."]
-  task amend ID [--verify ..] [--title ..] [--inv ..] [--drop-inv ..] [--scope ..] [--dep ..] --reason "..."
+  task amend [ID] [--verify ..] [--title ..] [--inv ..] [--drop-inv ..] [--scope ..] [--dep ..] --reason "..."
   task scope GLOB...              widen the active task's scope (logged)
 UNDERSTAND
   map                             repo overview (also saved in .sci/map.txt)
@@ -7317,7 +7388,10 @@ INSPECT
 
 
 def cmd_help(args):
-    print(HELP)
+    """`help`: everything; `help golden`: the lines about that command."""
+    entries = [e for e in re.split(r"\n(?=\S|  \S)", HELP) if e.startswith("  ")]
+    hit = [e for e in entries if args.topic and re.search(r"(?:^  |\| )%s\b" % re.escape(args.topic[0]), e)]
+    print("\n".join(hit) or HELP)
     return 0
 
 
@@ -7327,6 +7401,7 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("help")
+    s.add_argument("topic", nargs="*")
     s.set_defaults(fn=cmd_help)
     s = sub.add_parser("init")
     s.add_argument("--objective", default="")
@@ -7346,7 +7421,7 @@ def build_parser():
     tk.set_defaults(fn=cmd_task_list)
     s = tsub.add_parser("add")
     s.add_argument("title", nargs="?")
-    s.add_argument("--title", dest="title_opt")
+    s.add_argument("--title", "--name", dest="title_opt")
     s.add_argument("--verify", "--verify-cmd", dest="verify")
     s.add_argument("--scope", action="append")
     s.add_argument("--inv", "--invariant", dest="inv", action="append")
@@ -7370,7 +7445,7 @@ def build_parser():
     s.add_argument("--answer")
     s.set_defaults(fn=cmd_task_unblock)
     s = tsub.add_parser("amend")
-    s.add_argument("id")
+    s.add_argument("id", nargs="?")
     s.add_argument("--title")
     s.add_argument("--verify")
     s.add_argument("--inv", action="append")
@@ -7380,7 +7455,8 @@ def build_parser():
     s.add_argument("--reason")
     s.set_defaults(fn=cmd_task_amend)
     s = tsub.add_parser("scope")
-    s.add_argument("globs", nargs="+")
+    s.add_argument("globs", nargs="*")
+    s.add_argument("--scope", action="append")
     s.set_defaults(fn=cmd_task_scope)
 
     s = sub.add_parser("lock")
@@ -7392,10 +7468,12 @@ def build_parser():
     s.add_argument("--reason")
     s.set_defaults(fn=cmd_unlock)
     s = sub.add_parser("check")
+    s.add_argument("task_id", nargs="?")
     s.add_argument("--cmd")
     s.add_argument("--wait", type=int, metavar="SECS")
     s.set_defaults(fn=cmd_check)
     s = sub.add_parser("verify")
+    s.add_argument("task_id", nargs="?")
     s.add_argument("--quick", action="store_true")
     s.add_argument("--fresh", action="store_true")
     s.add_argument("--wait", type=int, metavar="SECS")
@@ -7407,6 +7485,7 @@ def build_parser():
     s = sub.add_parser("cancel")
     s.set_defaults(fn=cmd_cancel)
     s = sub.add_parser("done")
+    s.add_argument("task_id", nargs="?")
     s.add_argument("-m", "--message", default="")
     s.add_argument("--add", action="append")
     s.add_argument("--allow-outside")
@@ -7451,6 +7530,7 @@ def build_parser():
     s = sub.add_parser("golden")
     s.add_argument("action", choices=["add", "check", "list", "update", "retol", "rm"])
     s.add_argument("names", nargs="*")
+    s.add_argument("--name")
     s.add_argument("--cmd")
     s.add_argument("--rtol", type=float)
     s.add_argument("--atol", type=float)
@@ -7554,6 +7634,20 @@ def split_run_options(args):
     args.command = keep
 
 
+def right_task(args):
+    """`check T3`, `verify T3`, `done T3` (or `done "feat: x"`): they work on the active task; refuses another one."""
+    want = args.task_id
+    if command_name(args) == "done" and not re.match(r"[Tt]\d+\Z", want):
+        args.message, args.task_id = args.message or want, None
+        return
+    st = load_store().st
+    x, t = need_task(st, want), active_task(st)
+    if not t or t["id"] != x["id"]:
+        refuse("%s is %s, and this command works on the active task (%s)." % (x["id"], x["status"], t["id"] if t else "none"),
+               "Its test alone: .sci/sci run \"%s\"" % trunc(x["verify"], 160) if x["status"] == "done" or t else
+               ".sci/sci task start " + x["id"])
+
+
 def dispatch(argv):
     args = build_parser().parse_args(argv or ["help"])
     if command_name(args) == "run":
@@ -7563,6 +7657,8 @@ def dispatch(argv):
         print("REFUSED: usage: .sci/sci config %s KEY VALUE" % args.action)
         return 2
     try:
+        if getattr(args, "task_id", None):
+            right_task(args)
         if is_runner(args) and not JOB:
             bg = background_cfg()
             if bg and bg[0]:
