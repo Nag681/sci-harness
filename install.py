@@ -16,6 +16,7 @@ Standard library only; Python 3.8+. Linux, macOS and Windows (falls back to copi
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -422,8 +423,19 @@ def load_json(path):
     return data, raw
 
 
+def write_as(path, text, mode):
+    """Create or replace `path` with `text`; readable by nobody that `mode` leaves out, at any moment."""
+    with contextlib.suppress(OSError):
+        os.unlink(str(path))
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(str(path), mode)
+
+
 def edit_json(plan, path, fn):
-    """Apply fn(data) to a JSON settings file, keeping a timestamped backup of the old file.
+    """Apply fn(data) to a JSON settings file, keeping a timestamped backup of the old file. A settings file can hold
+    tokens, so the new file and the backup keep its permissions; a link (dotfiles) stays a link.
     Returns "changed", "unchanged" or None (file could not be parsed)."""
     data, raw = load_json(path)
     if data is None:
@@ -435,13 +447,15 @@ def edit_json(plan, path, fn):
         return "unchanged"
     if not plan.dry:
         path.parent.mkdir(parents=True, exist_ok=True)
+        real = Path(os.path.realpath(str(path)))
+        mode = stat.S_IMODE(os.stat(str(real)).st_mode) if real.exists() else 0o600
         if raw is not None:
             bak = path.with_name(path.name + ".bak-sci-" + STAMP)
-            bak.write_text(raw, encoding="utf-8")
+            write_as(bak, raw, mode)
             plan.say("  backup: %s" % tilde(bak))
-        tmp = path.with_name(path.name + ".tmp-sci")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(str(tmp), str(path))
+        tmp = real.with_name(real.name + ".tmp-sci")
+        write_as(tmp, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode)
+        os.replace(str(tmp), str(real))
     return "changed"
 
 

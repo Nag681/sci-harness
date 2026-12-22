@@ -294,6 +294,19 @@ class Repo:
     def backup_dir(self):
         return self.gitdir / "sci-backup"
 
+    def foreign(self):
+        """Why `.sci/` was not made by sci in this clone, or None. A clone, a pull or an unpacked archive can bring a
+        `.sci/` with any content: a program named sci, commands sci would run, text for the agent. None of that can
+        reach `.git/`, where sci keeps its own copy of the plan."""
+        if not any((self.dir / n).exists() for n in ("sci", "sci.py", "sci.cmd", "state.json", "config.json")):
+            return None
+        own, kept = read_text(self.dir / "state.json"), read_text(self.backup_dir / "state.json")
+        if own is not None and own == kept:
+            return None  # also when a human committed sci's own folder by mistake
+        if git(self.root, ["ls-files", "-z", "--", SD], check=False).stdout:
+            return "git tracks files in it, so it came with the repository"
+        return None if kept is not None else "the git directory has no record of it"
+
     def rel(self, path):
         try:
             return Path(path).resolve().relative_to(self.root.resolve()).as_posix()
@@ -632,8 +645,8 @@ class Store:
     def load(self):
         st = self._read_json(self.state_path, "state.json")
         if st is None:
-            refuse("No sci state found in %s." % self.repo.root,
-                   'Initialize from the repo root: %s <skill-dir>/scripts/sci.py init --objective "<goal>"' % PY_HINT)
+            refuse("sci is not set up in %s yet." % self.repo.root,
+                   '%s init --objective "<the user\'s request, in their own words>"' % self_hint())
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(self._read_json(self.config_path, "config.json") or {})
         regions_v = int(st.get("regions_v") or 1)
@@ -1164,6 +1177,16 @@ def python_argv():
 
 
 PY_HINT = ("py -3" if shutil.which("py") else "python") if WINDOWS else "python3"
+
+
+def self_hint():
+    """How to run this very file, for commands sci prints before `.sci/sci` exists."""
+    path, home = str(Path(__file__).resolve()), str(Path.home())
+    if WINDOWS:
+        return '%s "%s"' % (PY_HINT, path)
+    if path.startswith(home + os.sep) and shlex.quote(path[len(home):]) == path[len(home):]:
+        return "%s ~%s" % (PY_HINT, path[len(home):])
+    return "%s %s" % (PY_HINT, shlex.quote(path))
 
 
 def kill_tree(p):
@@ -3609,7 +3632,36 @@ def find_root():
         refuse("Not inside a git repository (cwd: %s)." % os.getcwd(),
                "cd into the repository root first. sci needs git; if the project has no git repo, ask the human "
                "to run `git init && git add -A && git commit -m baseline`.")
-    return Path(p.stdout.strip())
+    root = Path(p.stdout.strip())
+    why = Repo(root).foreign()
+    if why:
+        refuse("The .sci/ folder in this repository was not made here (%s). Do not run `.sci/sci`: it can be any "
+               "program, and the plan next to it can hold any command." % why,
+               '%s init --objective "<the user\'s request>"  (moves that folder into .git/ and starts a fresh plan). '
+               "If the human says the plan is theirs, add --adopt." % self_hint())
+    return root
+
+
+def version_key(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")) or (0,)
+
+
+def update_project_copy(repo):
+    """Run from the installed skill: give the project this version of the tool, unless its own copy is newer. A copy
+    that git tracks came with a clone or a pull, whatever version it claims to be."""
+    dst = repo.dir / "sci.py"
+    if Path(__file__).resolve().parent.name == SD or not dst.exists():
+        return None
+    text = read_text(dst) or ""
+    m = re.search(r'(?m)^VERSION = "([\w.]+)"', text[:8192])
+    have = m.group(1) if m else ""
+    if text == read_text(Path(__file__).resolve()) and read_text(repo.dir / "sci") == SCI_WRAPPER:
+        return None
+    if version_key(have) > version_key(VERSION) and not git(
+            repo.root, ["ls-files", "-z", "--"] + [SD + "/" + n for n in ("sci.py", "sci", "sci.cmd")], check=False).stdout:
+        return None
+    vendor_self(repo)
+    return have or "?"
 
 
 # Each interpreter is tried, because on Windows (Git Bash) python3/python may be Microsoft Store stubs.
@@ -3713,6 +3765,14 @@ def cmd_init(args):
                "`git init && git add -A && git commit -m baseline` first.")
     repo = Repo(p.stdout.strip())
     store = Store(repo)
+    why = None if Path(__file__).resolve().parent.name == SD else repo.foreign()
+    if why and args.adopt:
+        print("Adopting the .sci/ folder that was here (%s). sci will run the commands in its plan." % why)
+    elif why:
+        dst = repo.gitdir / ("sci-foreign-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        shutil.move(str(repo.dir), str(dst))
+        print("WARNING: this repository had a .sci/ folder that was not made here (%s). sci moved it to %s, ran "
+              "nothing from it and starts a fresh plan. Tell the human." % (why, dst))
     ver = re.search(r"(\d+)\.(\d+)", git(repo.root, ["--version"]).stdout)
     if ver and (int(ver.group(1)), int(ver.group(2))) < (2, 23):
         print("WARNING: git %s.%s is old; `.sci/sci restore` needs git >= 2.23." % (ver.group(1), ver.group(2)))
@@ -3783,14 +3843,16 @@ def installed_newer():
             return None
     except OSError:
         return None
-    ver = lambda v: tuple(int(x) for x in v.split("."))  # noqa: E731
-    return (m.group(1), VERSION, str(src)) if ver(m.group(1)) > ver(VERSION) else None
+    return (m.group(1), VERSION, str(src)) if version_key(m.group(1)) > version_key(VERSION) else None
 
 
 def cmd_resume(args):
     store = load_store()
     repo = store.repo
     live_tree = None
+    updated = update_project_copy(repo)
+    if updated:
+        print("note: updated this project's .sci/sci from %s to %s; the plan is kept." % (updated, VERSION))
     with state_lock(repo, required=False) as held:
         st, cfg = store.load()
         t = active_task(st)
@@ -6166,6 +6228,7 @@ def build_parser():
     s.add_argument("--objective", default="")
     s.add_argument("--test-cmd", default="")
     s.add_argument("--regress-cmd", default="")
+    s.add_argument("--adopt", action="store_true")
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("resume", aliases=["status"])
     s.add_argument("--brief", action="store_true")

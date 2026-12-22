@@ -126,9 +126,17 @@ on with the others. At the end it gives you the report.
 <summary><b>How do I update or uninstall?</b></summary>
 
 Run the install command again, then restart your agent. Each project keeps its own copy of the tool in `.sci/`;
-`.sci/sci resume` says when a newer one is installed, and
-`python3 ~/.local/share/agent-skills/sci/scripts/sci.py init` updates it with the plan kept. To remove
-everything, run the installer with `--uninstall`.
+the agent's first command of a session brings it up to date and keeps the plan. To remove everything, run the
+installer with `--uninstall`.
+
+</details>
+
+<details>
+<summary><b>What if a repository I cloned already has a <code>.sci/</code> folder?</b></summary>
+
+sci does not trust it. The plan and the tool in it came from someone else, so the agent is told to start its own
+plan and the folder is set aside in your git directory. Hooks never read a plan that this machine did not write.
+`init --adopt` keeps a folder you brought over yourself, for example from another computer.
 
 </details>
 

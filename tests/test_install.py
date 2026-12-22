@@ -123,6 +123,26 @@ class TestInstall(unittest.TestCase):
         self.assertFalse(h.p(".agents/skills/" + NAME).exists())
         self.assertFalse(h.p(".gemini/config/plugins/" + NAME).exists())
 
+    @unittest.skipIf(WINDOWS, "POSIX permissions and links")
+    def test_settings_keep_their_permissions_and_links(self):
+        h = Home(self, agents=("claude",))
+        settings = h.p(".claude/settings.json")
+        h.write_json(".claude/settings.json", {"env": {"API_TOKEN": "t"}})
+        settings.chmod(0o600)
+        h.run("--hooks")
+        files = [settings] + list(h.p(".claude").glob("settings.json.bak-sci-*"))
+        self.assertEqual([oct(f.stat().st_mode & 0o777) for f in files], ["0o600"] * 2)
+        dotfile = h.root / "dotfiles-settings.json"
+        dotfile.write_text('{"model": "haiku"}')
+        settings.unlink()
+        settings.symlink_to(dotfile)
+        h.run("--hooks")
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(len(our_commands(json.loads(dotfile.read_text())["hooks"])), 3)
+        h.run("--remove-hooks")
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(json.loads(dotfile.read_text()), {"model": "haiku"})
+
     def test_hooks_merge_with_user_hooks_and_uninstall_removes_only_ours(self):
         h = Home(self)
         user_hook = {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo mine"}]}

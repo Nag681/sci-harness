@@ -28,19 +28,19 @@ Run every command from the repository root.
 
 ## 1. Start or recover (always first)
 
+The first command of every session (Windows: `py -3` or `python` instead of `python3`):
+
 ```
-.sci/sci resume
+python3 <this-skill-folder>/scripts/sci.py resume
 ```
 
-- It prints the objective, tasks, active task, ruled-out causes, notes and a `NEXT:` line.
-  **Do what `NEXT:` says.**
-- If it fails with `No such file or directory`, this repo is new to the harness:
-  `python3 <this-skill-folder>/scripts/sci.py init --objective "<the user's goal in one line>"`
-  (Windows: `py -3` or `python` instead of `python3`. Folder unknown? It is usually
-  `~/.local/share/agent-skills/sci`; otherwise `ls ~/.claude/skills/sci ~/.agents/skills/sci 2>/dev/null`,
-  and only then `find ~ -maxdepth 6 -path '*/sci/scripts/sci.py' 2>/dev/null | head -1`)
-- Run `.sci/sci resume` again after any summary or compaction, after finishing a task, and whenever you
-  are unsure.
+- It prints the objective, tasks, active task, ruled-out causes, notes and a `NEXT:` line, or the `init`
+  command when this repository has no plan yet. **Do what `NEXT:` says.**
+- Folder unknown? It is usually `~/.local/share/agent-skills/sci`; otherwise
+  `ls -d ~/.claude/skills/sci ~/.agents/skills/sci 2>/dev/null`.
+- From then on the short form is enough: `.sci/sci <command>`. (Not before: a cloned repository can bring its
+  own `.sci/` folder, and the first command checks that.)
+- Run `.sci/sci resume` after every summary or compaction, after finishing a task, and whenever you are unsure.
 - Every sci command ends with a `[sci] ... NEXT: ...` line. Read it every time.
 
 ## 2. Rules

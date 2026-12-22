@@ -67,22 +67,27 @@ def find_root(payload, extra=None):
     return None
 
 
+def own_copy(root, name):
+    """sci's own copy of a state file, from the git directory. Never the one in `.sci/`: a clone or a pull can bring
+    a `.sci/state.json` with any text in it, and these hooks put its text in front of the agent."""
+    try:
+        git = root / ".git"
+        if git.is_file():  # a worktree or submodule: `gitdir: <path>`
+            m = re.match(r"gitdir:\s*(.+)", git.read_text(encoding="utf-8"))
+            git = root / m.group(1).strip()
+        with open(str(git / "sci-backup" / name), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def load_state(root):
-    for name in ("state.json", "state.json.bak"):
-        try:
-            with open(str(root / ".sci" / name), encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            continue
-    return None
+    return own_copy(root, "state.json")
 
 
 def load_config(root):
-    try:
-        with open(str(root / ".sci" / "config.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    return own_copy(root, "config.json") or {}
 
 
 def anchor(st):
