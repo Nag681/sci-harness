@@ -54,6 +54,49 @@ for (let i = 1; i <= 80; i++) { const r = await result("ls"); if (r) out.lines.p
 console.log(JSON.stringify(out));
 '''
 
+# An agent that works on without a check, stops too early, and loses its connection.
+UNATTENDED = r'''
+import sci from %(pi)s;
+import { readFileSync, writeFileSync } from "node:fs";
+const real = globalThis.setTimeout;
+const timers = [];
+globalThis.setTimeout = (fn, ms) => (ms < 60000 ? real(fn, ms) : (timers.push([fn, ms / 60000]), { unref() {} }));
+const on = {};
+const sent = [];
+let end = "stop";
+const ctx = { cwd: dir, mode: "tui", ui: { notify: () => {} }, isIdle: () => true,
+              sessionManager: { getBranch: () => [{ type: "message", message: { role: "assistant", stopReason: end } }] } };
+sci(python)({ on: (name, fn) => { on[name] = (e) => fn(e, ctx); }, sendMessage: (m, o) => sent.push([m, o]) });
+run("init", "--objective", "Parser", "--test-cmd", "true");
+run("task", "add", "parser", "--verify", "false", "--scope", "src");
+out.off = await on.agent_before_settle({ entries: [] });
+run("config", "set", "autopilot", "true");
+run("task", "start");
+out.go = [];
+for (let i = 0; i < 3; i++) out.go.push(await on.agent_before_settle({ entries: ["other"] }));
+end = "error";
+out.error = await on.agent_before_settle({ entries: [] });
+out.tries = [];
+for (let i = 0; i < 14; i++) {
+  await on.agent_settled({ aborted: false });
+  const next = timers.pop();
+  if (next) { out.tries.push(next[1]); next[0](); }
+}
+await on.agent_settled({ aborted: true });
+out.sent = sent.length;
+out.last = sent.at(-1);
+const file = dir + "/.git/sci-backup/state.json";
+writeFileSync(file, readFileSync(file, "utf8").replace(/"(started|created)": "20/g, '"$1": "19'));
+writeFileSync(dir + "/parser.py", "x = 1\n");
+out.lines = [];
+for (let i = 1; i <= 100; i++) {
+  const command = i === 50 ? ".sci/sci check" : "ls";
+  const r = await on.tool_result({ toolName: "bash", input: { command }, content: [{ type: "text", text: "x" }] });
+  if (r) out.lines.push([i, r.content[1].text]);
+}
+console.log(JSON.stringify(out));
+'''
+
 OPENCODE = r'''
 import sci from %(opencode)s;
 const plugin = sci(python);
@@ -145,6 +188,20 @@ class TestPlugins(unittest.TestCase):
         self.assertIn("Long-horizon harness active", out["brief"]["message"]["content"])
         self.assertNotIn("again", out)
         self.assertEqual(out["lines"], [])  # no file changed
+
+    def test_an_unattended_agent_in_pi(self):
+        out, _ = self.play(UNATTENDED)
+        self.assertNotIn("off", out)  # only when the human wants it
+        for go in out["go"][:2]:
+            self.assertTrue(go["continue"])
+            self.assertEqual((go["entries"][0], go["entries"][1]["type"]), ("other", "custom_message"))
+            self.assertIn("[sci autopilot] The objective is not finished. NEXT: ", go["entries"][1]["content"])
+        self.assertIsNone(out["go"][2])  # it stopped twice without progress
+        self.assertNotIn("error", out)
+        self.assertEqual(out["tries"], [1, 5, 15, 30] + [60] * 8)
+        self.assertEqual((out["sent"], out["last"][1]), (12, {"triggerTurn": True}))
+        self.assertEqual([i for i, _ in out["lines"]], [40, 89])
+        self.assertIn("40 tool calls and 1 changed file (parser.py) since the last check of T1", out["lines"][0][1])
 
     def test_opencode(self):
         out, d = self.play(OPENCODE)

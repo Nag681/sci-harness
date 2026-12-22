@@ -333,7 +333,8 @@ def claude_style_hooks(home_dir, tool_matcher):
         pre = {"matcher": tool_matcher, "hooks": pre["hooks"]}
     return {"SessionStart": [{"hooks": [entry("claude-session-start")]}],
             "UserPromptSubmit": [{"hooks": [entry("claude-prompt")]}],
-            "PreToolUse": [pre]}
+            "PreToolUse": [pre],
+            "Stop": [{"hooks": [entry("claude-stop")]}]}
 
 
 def gemini_hooks(home_dir):
@@ -342,7 +343,8 @@ def gemini_hooks(home_dir):
     return {"SessionStart": [{"hooks": [entry("sci-session-start", "gemini-session-start")]}],
             "BeforeAgent": [{"hooks": [entry("sci-before-agent", "gemini-before-agent")]}],
             "BeforeTool": [{"matcher": "run_shell_command",
-                            "hooks": [entry("sci-before-tool", "gemini-before-tool")]}]}
+                            "hooks": [entry("sci-before-tool", "gemini-before-tool")]}],
+            "AfterAgent": [{"hooks": [entry("sci-after-agent", "gemini-after-agent")]}]}
 
 
 def agy_hooks(home_dir):

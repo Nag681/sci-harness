@@ -5,6 +5,7 @@
 //   what the human types    is saved word for word; `resume` shows it from then on
 //   before a shell command  a destructive git command (or deleting .sci/) is refused, with the reason
 //   every 40 tool calls     one line, only if files changed without a check or without an active task
+//   before it stops         with `.sci/sci config set autopilot true` (2.x): it goes on while tasks are open
 //
 // These texts join the conversation where they arise. Text that changes does not belong in the system prompt: it comes
 // first, so every change makes the provider read the whole conversation again instead of using its cache.
@@ -104,6 +105,11 @@ export default function sci(python) {
         const at = ms.findLastIndex((m) => m.id === s.note.after);
         if (at < 0) s.note = undefined;
         else ms.splice(at + s.note.gap, 0, { role: "user", content: [{ type: "text", text: s.note.text }] });
+      });
+      await on(ctx.session, "experimental.idle", async (event) => {
+        const s = await of(event.sessionID);
+        const text = s.child ? "" : await s.hook.stopping();
+        if (text) await ctx.session.synthetic({ sessionID: event.sessionID, text }); // a new message: it takes a turn
       });
       await on(ctx.tool, "execute.before", async (event) => {
         const args = event && (event.input ?? event.args);

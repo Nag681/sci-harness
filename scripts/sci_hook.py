@@ -6,11 +6,10 @@ Does nothing unless the workspace repo has an initialized .sci/ (and is not paus
 install globally. Never fails: on any error it prints the harness's neutral answer and exits 0.
 
   sci_hook.py agy-session-start | agy-pre-invocation | agy-pre-tool | agy-stop      (Antigravity CLI/IDE)
-  sci_hook.py claude-session-start | claude-prompt | claude-pre-tool                (Claude Code, Codex CLI)
-  sci_hook.py gemini-session-start | gemini-before-agent | gemini-before-tool       (Gemini CLI)
-  sci_hook.py js-compacted | js-brief | js-pre-tool | js-prompts | js-nudge         (pi and OpenCode, through
-                                                                                     scripts/pi_extension.mjs and
-                                                                                     scripts/opencode_plugin.mjs)
+  sci_hook.py claude-session-start | claude-prompt | claude-pre-tool | claude-stop  (Claude Code, Codex CLI)
+  sci_hook.py gemini-session-start | gemini-before-agent | gemini-before-tool | gemini-after-agent    (Gemini CLI)
+  sci_hook.py js-compacted | js-brief | js-pre-tool | js-prompts | js-nudge | js-stop    (pi and OpenCode, through
+                                           scripts/pi_extension.mjs and scripts/opencode_plugin.mjs)
   sci_hook.py plain [DIR]                                                           (anything else)
 
 The hook payload (JSON) is read from stdin when present.
@@ -389,18 +388,18 @@ def context(event, text):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
-def stop_decision(root, st, payload):
-    cfg = load_config(root)
-    if not cfg.get("autopilot"):
-        return {}
-    if payload.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
-        return {}
+def keep_going(root, st, failed=False):
+    """What to tell an agent that is about to stop while tasks are open, or "" (stop). Only with `config set autopilot
+    true`: an agent that stops halfway leaves the work standing until the human comes back. It gives up when the agent
+    stops twice without progress; a `failed` request is not the agent's doing."""
+    if not load_config(root).get("autopilot"):
+        return ""
     tasks = st.get("tasks") or []
     active = [t for t in tasks if t.get("status") == "active"]
     done = set(t["id"] for t in tasks if t.get("status") == "done")
     eligible = [t for t in tasks if t.get("status") == "todo" and all(d in done for d in t.get("deps") or [])]
     if not active and not eligible:
-        return {}
+        return ""
     hs_path = root / ".sci" / "hook_state.json"
     try:
         hs = json.loads(hs_path.read_text(encoding="utf-8"))
@@ -410,16 +409,16 @@ def stop_decision(root, st, payload):
     progress = [st.get("runs"), [[t.get("id"), t.get("status")] for t in tasks]]
     if hs.get("progress") != progress:
         hs = {"progress": progress, "streak": 0}
-    if hs.get("streak", 0) >= 2:
-        return {}
-    hs["streak"] = hs.get("streak", 0) + 1
+    if hs.get("streak", 0) >= 2 and not failed:
+        return ""
+    hs["streak"] = hs.get("streak", 0) + (not failed)
     try:
         hs_path.write_text(json.dumps(hs), encoding="utf-8")
     except Exception:
         pass
-    return {"decision": "continue",
-            "reason": "[sci autopilot] The objective is not finished. NEXT: %s  If you need the human, run "
-                      "`.sci/sci task block <ID> --reason \"<question>\"` and then stop." % st.get("next", "")}
+    return ("[sci autopilot] The objective is not finished. NEXT: %s  If you need the human, run "
+            "`.sci/sci task block <ID> --reason \"<question>\"`, go on with another task, and stop only when none is "
+            "left." % st.get("next", ""))
 
 
 def main(argv):
@@ -451,7 +450,14 @@ def main(argv):
             reason = destructive_reason(tool_command(payload)) if st else None
             res = {"decision": "deny", "reason": DENY_TEXT % reason} if reason else {}
         elif mode == "agy-stop":
-            res = stop_decision(root, st, payload) if st else {}
+            res = {}
+            if st and payload.get("terminationReason") in (None, "", "NO_TOOL_CALL"):
+                why = keep_going(root, st)
+                res = {"decision": "continue", "reason": why} if why else {}
+        elif mode in ("claude-stop", "gemini-after-agent"):
+            why = keep_going(root, st) if st else ""
+            res = {"decision": "block" if mode == "claude-stop" else "deny", "reason": why} if why else (
+                None if mode == "claude-stop" else {})
         elif mode == "claude-session-start":
             res = None
             if st and payload.get("source") == "compact":
@@ -488,6 +494,9 @@ def main(argv):
             if st:
                 f = requests_file(root)
                 remember(root, (payload.get("before") or [] if f and not f.exists() else []) + (payload.get("prompts") or []))
+        elif mode == "js-stop":
+            why = keep_going(root, st, bool(payload.get("failed"))) if st else ""
+            res = {"text": why} if why else {}
         elif mode == "js-nudge":
             text = nudge(root, st, int(payload.get("calls") or 0)) if st else ""
             res = {"text": text} if text else {}

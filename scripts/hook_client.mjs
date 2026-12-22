@@ -124,6 +124,12 @@ export function client(python, cwd) {
       return text((await ask(py, "js-pre-tool", { cwd: cwd(), tool_input: { command } })).deny);
     },
 
+    /** With autopilot on and tasks open: what to tell an agent that is about to stop (`failed`: because a request to
+     *  the model failed), else "". */
+    async stopping(failed = false) {
+      return active(cwd()) ? text((await ask(py, "js-stop", { cwd: cwd(), failed })).text) : "";
+    },
+
     /** Count a finished tool call; now and then a reminder to add to its result, else "". */
     async called(command) {
       if (/\bsci(?:\.py|\.cmd)?["']?\s/.test(text(command))) {

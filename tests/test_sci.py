@@ -3367,6 +3367,11 @@ class TestHooks(unittest.TestCase):
         self.assertIsNone(stop())
         sb.sci("check")
         self.assertEqual([stop(), stop(), stop()], ["continue", "continue", None])
+        sb.sci("check")
+        out = [self.hook("claude-stop", {"cwd": str(sb.root)}), self.hook("gemini-after-agent", {"cwd": str(sb.root)}),
+               self.hook("claude-stop", {"cwd": str(sb.root)}), self.hook("gemini-after-agent", {"cwd": str(sb.root)})]
+        self.assertEqual([json.loads(x or "{}").get("decision") for x in out], ["block", "deny", None, None])
+        self.assertIn("[sci autopilot] The objective is not finished. NEXT: ", json.loads(out[0])["reason"])
         sb.ok("pause")
         self.assertEqual(json.loads(self.hook("agy-pre-invocation", ws)), {})
 
