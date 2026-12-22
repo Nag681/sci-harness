@@ -2252,6 +2252,11 @@ def doc_mentions(text, refs):
 _REFS_MEMO = {}
 
 
+# Text files at the top of the repository that git does not track: the human's notes and prompts, stray logs. They count
+# as documents, unless code, a test or a command names them.
+LOOSE_TEXT_RE = re.compile(r"(?!requirements|constraints|cmakelists|robots)[^/]+\.(?:txt|log)\Z", re.I)
+
+
 def doc_refs(store, tree, files):
     """What snapshot `tree` says about its documentation files (doc_globs): which ones exist, the names and
     extensions that source code, tests, build files (Makefile, tox.ini ...) or scripts named by a sci command
@@ -2262,12 +2267,15 @@ def doc_refs(store, tree, files):
     key = (tree, json.dumps([cfg.get("doc_globs"), cfg.get("test_globs"), cmds]))
     if key in _REFS_MEMO:
         return _REFS_MEMO[key]
-    docs = [p for p in files if is_doc(p, cfg)]
+    loose = [p for p in files if LOOSE_TEXT_RE.match(p) and not is_doc(p, cfg)]
+    if loose:
+        loose = sorted(set(loose) - tracked_set(store.repo))
+    docs = [p for p in files if is_doc(p, cfg)] + loose
     names = set(p.rsplit("/", 1)[-1].lower() for p in docs)
     refs = {"docs": docs, "names": names, "exts": set(os.path.splitext(n)[1] for n in names) - {""},
             "odd": set(n for n in names if not re.match(r"^[\w.-]+$", n)),  # spaces etc.: substring search
             "code_dirs": set(p.rsplit("/", 1)[0] for p in files if "/" in p and SRC_EXT_RE.search(p)),
-            "hits": set()}
+            "hits": set(), "loose": set(loose)}
     if docs:
         refs["hits"] = doc_mentions(" ".join(pytest_ini(store.repo.root).get("addopts") or []), refs)
         doc_set = set(docs)
@@ -2354,7 +2362,7 @@ def inert_docs(store, tree, files, cmds=None):
 
     def inert(p):
         name = p.rsplit("/", 1)[-1].lower()
-        if name in hits or os.path.splitext(name)[1] in hits:
+        if name in hits or (p not in refs["loose"] and os.path.splitext(name)[1] in hits):
             return False
         d = p
         while "/" in d:
@@ -3255,6 +3263,11 @@ def blame_tasks(covered, failures):
 
 # --------------------------------------------------------------------------- next step / anchor / handoff
 
+def finish_text(t):
+    return ("Check passes. If %s is complete: `.sci/sci done -m \"<type>: <summary>\"` (it locks the tests, runs the full "
+            "verify, commits and starts the next task). If not: the next small step, then `.sci/sci check`." % t["id"])
+
+
 def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
     if st.get("paused"):
         return "Harness paused (`.sci/sci unpause` to resume)."
@@ -3291,12 +3304,15 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                     "name (`.sci/sci task amend %s --verify \"...\" --reason \"...\"`), then `.sci/sci check`." % t["id"])
         if lc and lc.get("ok") and t.get("uncompiled"):
             return uncompiled_text(t["uncompiled"])
+        if lc and lc.get("ok") and t.get("verified_tree") and t.get("verified_full") and (
+                not live_tree or live_tree == t["verified_tree"] or live_ok):
+            return 'Verified. Run `.sci/sci done -m "<type>: <summary>"`.'
         if not is_locked(t):
             if lc is None:
                 return ("Read the code (.sci/sci find <symbol>), write or pick the acceptance test, then `.sci/sci check` "
                         "(FAIL expected for new behavior, PASS for a refactor).")
             if lc.get("ok"):
-                return "Check passes. Lock the acceptance tests: `.sci/sci lock`, then run `.sci/sci verify`."
+                return finish_text(t)
             return ("If the check fails for the expected reason (feature missing, not a broken test), lock the "
                     "acceptance tests: `.sci/sci lock`, then implement in small steps.")
         p = t.get("pending")  # the step the last verify failed on (set_pending)
@@ -3314,14 +3330,7 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             return "Fix the code (not the tests), then `.sci/sci check`. Strike %d/3." % t.get("strikes", 0)
         if p and p.get("passed_tree") != lc.get("tree"):
             return "Run `.sci/sci check`: it also reruns what failed the last verify (%s)." % p["label"]
-        vt = t.get("verified_tree")
-        if not vt:
-            return "Checks pass. Run `.sci/sci verify` (full gate)."
-        if live_tree and live_tree != vt and not live_ok:
-            return "Files changed since the last verify. Run `.sci/sci verify` again."
-        if not t.get("verified_full"):
-            return "Quick verify passed. Run the full `.sci/sci verify` before `.sci/sci done`."
-        return 'Verified. Run `.sci/sci done -m "<summary>"`.'
+        return finish_text(t)
     nxt = next_eligible(st)
     if nxt:
         return "Start the next task: `.sci/sci task start` (%s: %s)." % (nxt["id"], trunc(nxt["title"], 70))
@@ -3922,7 +3931,7 @@ def job_label(repo, args):
         return "run " + trunc(" ".join(args.command), 60)
     if c == "golden":
         return " ".join(["golden", args.action] + list(args.names or []))
-    return c + (" " + tid if tid and c in ("check", "verify") else "")
+    return c + (" " + tid if tid and c in ("check", "verify", "done") else "")
 
 
 def wait_done(repo, n, secs):
@@ -4141,7 +4150,11 @@ def load_store():
     repo = Repo(find_root())
     _ROOT[:] = [repo.root]
     store = Store(repo)
-    store.load()
+    if store.exists():
+        with state_lock(repo, required=False):  # not between two files that another command is saving
+            store.load()
+    else:
+        store.load()
     for w in store.warnings:
         print("WARNING: " + w)
     return store
@@ -4575,17 +4588,51 @@ def cmd_task_show(args):
     return 0
 
 
+def begin_task(store, t):
+    """Make `t` the active task on the files as they are now. Returns the lines to print."""
+    st, cfg, repo = store.st, store.cfg, store.repo
+    tree, _ = snapshot(repo, cfg)
+    if t["status"] == "blocked":
+        store.log("TASK_UNBLOCK", task=t["id"], msg="started")
+    t.update({"status": "active", "started": now_iso(), "start_tree": tree, "start_head": head_sha(repo),
+              "preexisting_untracked": untracked_list(repo, cfg), "strikes": 0, "stop": None, "stop_cycles": 0,
+              "resets": 0, "was_locked": [],
+              "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
+              "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
+              "pending": None, "ran": {}, "uncompiled": [], "large_said": 0, "left_out": []})
+    st["active"] = t["id"]
+    st["violations"] = []
+    notes = unignore_scoped(store, t)
+    if notes and any("no longer ignores" in n for n in notes):
+        tree, _ = snapshot(repo, cfg)
+        t.update({"start_tree": tree, "preexisting_untracked": untracked_list(repo, cfg)})
+    set_ref(repo, t["id"] + "/start", tree, "sci %s start" % t["id"])
+    t["preexisting_dirty"] = dirty_tracked(repo, cfg) if head_sha(repo) else []
+    store.log("TASK_START", task=t["id"], msg=t["title"], tree=tree)
+    lines = task_card(t) + notes
+    if t["preexisting_dirty"]:
+        lines.append("  WARNING: uncommitted changes from before this task: %s. Avoid editing them; `.sci/sci done` "
+                     "commits whole files." % ", ".join(t["preexisting_dirty"][:6]))
+    refuted = hyps_for(st, None, "refuted")
+    if refuted:
+        lines.append("  Ruled out earlier (tested and false; do not re-test): " +
+                     "; ".join(trunc(h["text"], 60) for h in refuted[-4:]))
+    return lines
+
+
+def untouched(store, t):
+    """Whether nothing happened in active task `t` since it started: no check, no lock, no changed file."""
+    return not t.get("last_check") and not is_locked(t) and bool(t.get("start_tree")) and not tree_changes(
+        store.repo, t["start_tree"], snapshot(store.repo, store.cfg)[0])
+
+
 def cmd_task_start(args):
     store = load_store()
-    repo = store.repo
     with locked(store) as (st, cfg):
         cur = active_task(st)
         t = need_task(st, args.id) if args.id else (cur or next_eligible(st))
         if t is None:
             refuse("No eligible task to start.", ".sci/sci task list  (add tasks with .sci/sci task add, or unblock one)")
-        if cur and cur["id"] != t["id"]:
-            refuse("%s is already active. One task at a time." % cur["id"],
-                   "Finish it (.sci/sci verify, then .sci/sci done -m ...) or park it: .sci/sci task block %s --reason \"...\"" % cur["id"])
         if cur and cur["id"] == t["id"]:
             out(task_card(t))
             print("Already active.")
@@ -4596,35 +4643,15 @@ def cmd_task_start(args):
         missing = [d for d in t["deps"] if find_task(st, d)["status"] != "done"]
         if missing:
             refuse("%s depends on unfinished %s." % (t["id"], ", ".join(missing)), "Start %s first." % missing[0])
-        tree, big = snapshot(repo, cfg)
-        if t["status"] == "blocked":
-            store.log("TASK_UNBLOCK", task=t["id"], msg="started")
-        t.update({"status": "active", "started": now_iso(), "start_tree": tree, "start_head": head_sha(repo),
-                  "preexisting_untracked": untracked_list(repo, cfg), "strikes": 0, "stop": None, "stop_cycles": 0,
-                  "resets": 0, "was_locked": [],
-                  "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
-                  "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
-                  "pending": None, "ran": {}, "uncompiled": []})
-        st["active"] = t["id"]
-        st["violations"] = []
-        notes = unignore_scoped(store, t)
-        if notes and any("no longer ignores" in n for n in notes):
-            tree, big = snapshot(repo, cfg)
-            t.update({"start_tree": tree, "preexisting_untracked": untracked_list(repo, cfg)})
-        set_ref(repo, t["id"] + "/start", tree, "sci %s start" % t["id"])
-        dirty = dirty_tracked(repo, cfg) if head_sha(repo) else []
-        t["preexisting_dirty"] = dirty
-        store.log("TASK_START", task=t["id"], msg=t["title"], tree=tree)
+        if cur and untouched(store, cur):
+            cur["status"] = "todo"  # started by `done`, and nothing happened in it
+            drop_refs(store.repo, cur["id"])
+        elif cur:
+            refuse("%s is already active. One task at a time." % cur["id"],
+                   "Finish it (.sci/sci done -m ...) or park it: .sci/sci task block %s --reason \"...\"" % cur["id"])
+        lines = begin_task(store, t)
         store.save()
-    out(task_card(t))
-    out(notes)
-    if dirty:
-        print("  WARNING: uncommitted changes from before this task: %s. Avoid editing them; `.sci/sci done` commits whole "
-              "files." % ", ".join(dirty[:6]))
-    refuted = hyps_for(st, None, "refuted")
-    if refuted:
-        print("  Ruled out earlier (tested and false; do not re-test): " +
-              "; ".join(trunc(h["text"], 60) for h in refuted[-4:]))
+    out(lines)
     footer(store)
     return 0
 
@@ -4925,74 +4952,78 @@ def rust_lock_candidates(repo, cfg, t, changed):
     return res
 
 
+def lock_tests(store, t, paths=None, none_reason=None):
+    """Freeze the task's acceptance tests: `paths`, or what its verify command and its changes name. Refuses when it
+    cannot tell, and for a guarded test that changed. Returns the lines to print."""
+    repo, st, cfg = store.repo, store.st, store.cfg
+    if paths is None and not none_reason:
+        paths, missing = lock_candidates(repo, cfg, t, snapshot(repo, cfg)[0])
+        if not paths and missing:
+            refuse("The verify command names files that do not exist yet: %s" % ", ".join(missing[:5]),
+                   "Write the acceptance test first and `.sci/sci check` it (FAIL expected), then `.sci/sci lock`. "
+                   "If other files hold the tests, name them: .sci/sci lock <files>")
+        if not paths and RUNNER_RE.search(" " + t["verify"]):
+            refuse("The verify command runs tests, but no test file was found in it or among this task's changes.",
+                   "Name the files that hold the acceptance tests: .sci/sci lock tests/test_x.py [more]. If the task "
+                   "adds no test (e.g. a refactor guarded by existing tests): .sci/sci lock --none \"<why>\"")
+        if not paths:
+            none_reason = "verify command names no test file"
+    for p in paths or []:
+        if not (repo.root / p).is_file():
+            refuse("Not a file: %s" % p)
+        hit = next((g for g in cfg.get("ignore_globs") or [] if match_any(p, [g])), None)
+        if hit:
+            refuse("sci ignores %s (ignore_globs %s), so a lock on it would not hold." % (p, hit),
+                   ".sci/sci config remove ignore_globs %s, then .sci/sci lock %s" % (shlex.quote(hit), p))
+        was = guarded_version(st, t, p)
+        if was:
+            old, text = read_text(protected_copy_path(repo, was[0])), read_text(repo.root / p)
+            issues = guard_issues(p, old, test_region_text(p, text) if was[1] else text) if old is not None else []
+            if issues:
+                refuse("%s is already locked by %s and its tests changed since (%s). Locking it again would hide "
+                       "that." % (p, was[2], "; ".join(issues[:3])),
+                       "Undo it: .sci/sci restore --paths %s. If the test itself is wrong or must follow an "
+                       "intended change: .sci/sci unlock %s --reason \"<why>\", then .sci/sci lock %s" % (p, p, p))
+        if region_lockable(repo, cfg, p):
+            region = test_region_text(p, read_text(repo.root / p))
+            t["locked_regions"][p] = sha256_text(region)
+            store_protected_text(repo, region)
+        else:
+            t["locked"][p] = file_sha(repo.root / p)
+            store_protected_copy(repo, repo.root / p, t["locked"][p])
+        if p in t["unlocked"]:
+            t["unlocked"].remove(p)
+    if paths:
+        t["lock_none"] = None
+    if none_reason and not (t["locked"] or t["locked_regions"]):
+        t["lock_none"] = none_reason
+        add_review(st, t["id"], "no-lock", "nothing locked (%s); acceptance rests on `%s` alone"
+                   % (none_reason, t["verify"]))
+    lc = t.get("last_check")
+    t["red"] = bool(t.get("red") or (lc and not lc.get("ok") and not lc.get("empty")))
+    store.log("LOCK", task=t["id"], msg=", ".join(paths or []) or "(none: %s)" % none_reason)
+    if not paths:
+        L = ["Nothing to lock for %s: %s. The verify command `%s` is the acceptance check; changing it needs "
+             "`.sci/sci task amend` (flagged for review)." % (t["id"], none_reason, trunc(t["verify"], 100))]
+        if t["scope"]:
+            L.append("Files in the task scope (%s) are what the task changes, so they are never locked."
+                     % trunc(", ".join(t["scope"]), 80))
+        return L
+    return ["Locked for %s: %s" % (t["id"], lock_desc(t))]
+
+
 def cmd_lock(args):
     store = load_store()
-    repo = store.repo
-    none_reason = None
-    with locked(store) as (st, cfg):
+    with locked(store) as (st, _):
         t = require_active(st)
-        if args.none:
-            if len(args.none.strip()) < 10:
-                refuse("`--none` needs a real reason (it is shown to the human).",
-                       ".sci/sci lock --none \"<why this task has no test file to lock>\"")
-            paths, none_reason = [], args.none.strip()
-        elif args.paths:
-            paths = [norm_rel(repo.root, p) for p in args.paths]
-        else:
-            paths, missing = lock_candidates(repo, cfg, t, snapshot(repo, cfg)[0])
-            if not paths and missing:
-                refuse("The verify command names files that do not exist yet: %s" % ", ".join(missing[:5]),
-                       "Write the acceptance test first and `.sci/sci check` it (FAIL expected), then `.sci/sci lock`. "
-                       "If other files hold the tests, name them: .sci/sci lock <files>")
-            if not paths and RUNNER_RE.search(" " + t["verify"]):
-                refuse("The verify command runs tests, but no test file was found in it or among this task's changes.",
-                       "Name the files that hold the acceptance tests: .sci/sci lock tests/test_x.py [more]. If the task "
-                       "adds no test (e.g. a refactor guarded by existing tests): .sci/sci lock --none \"<why>\"")
-            if not paths:
-                none_reason = "verify command names no test file"
-        for p in paths:
-            if not (repo.root / p).is_file():
-                refuse("Not a file: %s" % p)
-            hit = next((g for g in cfg.get("ignore_globs") or [] if match_any(p, [g])), None)
-            if hit:
-                refuse("sci ignores %s (ignore_globs %s), so a lock on it would not hold." % (p, hit),
-                       ".sci/sci config remove ignore_globs %s, then .sci/sci lock %s" % (shlex.quote(hit), p))
-            was = guarded_version(st, t, p)
-            if was:
-                old, text = read_text(protected_copy_path(repo, was[0])), read_text(repo.root / p)
-                issues = guard_issues(p, old, test_region_text(p, text) if was[1] else text) if old is not None else []
-                if issues:
-                    refuse("%s is already locked by %s and its tests changed since (%s). Locking it again would hide "
-                           "that." % (p, was[2], "; ".join(issues[:3])),
-                           "Undo it: .sci/sci restore --paths %s. If the test itself is wrong or must follow an "
-                           "intended change: .sci/sci unlock %s --reason \"<why>\", then .sci/sci lock %s" % (p, p, p))
-            if region_lockable(repo, cfg, p):
-                region = test_region_text(p, read_text(repo.root / p))
-                t["locked_regions"][p] = sha256_text(region)
-                store_protected_text(repo, region)
-            else:
-                t["locked"][p] = file_sha(repo.root / p)
-                store_protected_copy(repo, repo.root / p, t["locked"][p])
-            if p in t["unlocked"]:
-                t["unlocked"].remove(p)
-        if paths:
-            t["lock_none"] = None
-        if none_reason and not (t["locked"] or t["locked_regions"]):
-            t["lock_none"] = none_reason
-            add_review(st, t["id"], "no-lock", "nothing locked (%s); acceptance rests on `%s` alone"
-                       % (none_reason, t["verify"]))
-        lc = t.get("last_check")
-        t["red"] = bool(t.get("red") or (lc and not lc.get("ok") and not lc.get("empty")))
-        store.log("LOCK", task=t["id"], msg=", ".join(paths) or "(none: %s)" % none_reason)
+        if args.none and len(args.none.strip()) < 10:
+            refuse("`--none` needs a real reason (it is shown to the human).",
+                   ".sci/sci lock --none \"<why this task has no test file to lock>\"")
+        paths = [norm_rel(store.repo.root, p) for p in args.paths] if args.paths else None
+        lines = lock_tests(store, t, None if args.none else paths, args.none.strip() if args.none else None)
         store.save()
-    if not paths:
-        print("Nothing to lock for %s: %s. The verify command `%s` is the acceptance check; changing it needs "
-              "`.sci/sci task amend` (flagged for review)." % (t["id"], none_reason, trunc(t["verify"], 100)))
-        if t["scope"]:
-            print("Files in the task scope (%s) are what the task changes, so they are never locked."
-                  % trunc(", ".join(t["scope"]), 80))
-    else:
-        print("Locked for %s: %s" % (t["id"], lock_desc(t)))
+    out(lines)
+    if t["locked"] or t["locked_regions"]:
         if t["locked_regions"]:
             print("In %s only the tests (#[cfg(test)] modules, #[test] functions) are locked; edit the code around "
                   "them freely. New tests may be added." % ", ".join(sorted(t["locked_regions"])))
@@ -5137,6 +5168,23 @@ STOP_BANNER = ("!!! STOP: 3 failed fix attempts in a row. Do NOT edit code now.\
                "!!! Then fix only the confirmed cause. Undo bad edits with: .sci/sci restore")
 
 
+# Files that a change in scope makes tools (or good order) change too: lock files of package managers, ignore lists.
+COMPANION_RE = re.compile(r"(?:^|/)(?:Cargo\.lock|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|"
+                          r"bun\.lockb?|deno\.lock|poetry\.lock|uv\.lock|pdm\.lock|Pipfile\.lock|go\.sum|go\.work\.sum|"
+                          r"Gemfile\.lock|composer\.lock|flake\.lock|\.gitignore|\.gitattributes)$")
+
+
+def out_of_scope(store, t, paths):
+    """The changed `paths` that are outside the task's scope and still end up in its commit: no tests, documents or
+    companion files, and no untracked file that was there before the task (the human's notes, a log)."""
+    if not t["scope"]:
+        return []
+    cfg, before = store.cfg, set(t.get("preexisting_untracked") or [])
+    left = [p for p in paths if not is_test(p, cfg) and not match_any(p, t["scope"]) and not COMPANION_RE.search(p)]
+    tracked = tracked_set(store.repo) if before and left else set()
+    return [p for p in left if p not in before or p in tracked]
+
+
 def scope_warnings(store, t, cur_tree):
     repo, cfg = store.repo, store.cfg
     if not t.get("start_tree"):
@@ -5144,14 +5192,16 @@ def scope_warnings(store, t, cur_tree):
     ns = tree_numstat(repo, t["start_tree"], cur_tree)
     w = []
     total = sum(a + d for a, d in ns.values())
-    if total > int(cfg.get("max_diff_lines") or 400):
-        w.append("DIFF LARGE: %d changed lines in %d files. Small steps are safer; consider splitting the task or "
-                 "`.sci/sci restore` and redoing it smaller." % (total, len(ns)))
-    if t["scope"]:
-        outside = [p for p in ns if not is_test(p, cfg) and not match_any(p, t["scope"]) and not is_doc(p, cfg)]
-        if outside:
-            w.append("OUT OF SCOPE: %s. Revert unless needed (`.sci/sci restore --paths <file>`); if truly needed, "
-                     "`.sci/sci task scope <glob>`." % ", ".join(outside[:6]))
+    limit = int(cfg.get("max_diff_lines") or 400) * 2 ** int(t.get("large_said") or 0)
+    if total > limit:  # said once, and again each time the change has doubled
+        while total > limit:
+            t["large_said"], limit = int(t.get("large_said") or 0) + 1, limit * 2
+        w.append("DIFF LARGE: %d changed lines in %d files. If part of it works on its own, finish that first "
+                 "(`.sci/sci done`) and put the rest into a new task." % (total, len(ns)))
+    outside = [p for p in out_of_scope(store, t, list(ns)) if not is_doc(p, cfg)]
+    if outside:
+        w.append("OUT OF SCOPE: %s. Revert unless needed (`.sci/sci restore --paths <file>`); if truly needed, "
+                 "`.sci/sci task scope <glob>`." % ", ".join(outside[:6]))
     new_rs = [p for p in ns if p.endswith(".rs")]
     t["uncompiled"] = uncompiled_modules(
         repo, [p for s_, p in tree_changes(repo, t["start_tree"], cur_tree) if s_ == "A"]) if new_rs else []
@@ -5865,7 +5915,8 @@ def cmd_verify(args):
                            if args.quick else ""))
     if t and t.get("stop"):
         print(STOP_BANNER)
-    footer(store)
+    if not getattr(args, "inside_done", False):
+        footer(store)
     return 0 if ok else 1
 
 
@@ -5875,9 +5926,46 @@ PRINT_RE = re.compile(r"^\s*(?:print\(|console\.log\(|println!\(|fmt\.Print|std:
                       r"print\s*\*\s*,)")
 
 
-def cmd_done(args):
+SECRET_RE = re.compile(
+    r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|\b(?:sk-(?=[\w-]*\d)(?=[\w-]*[A-Z])[\w-]{24,}|[a-z]{2,4}_sk_\w{16,}|"
+    r"gh[pousr]_\w{30,}|github_pat_\w{40,}|glpat-[\w-]{20,}|xox[abprs]-[\w-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"AIza[\w-]{35}|hf_[A-Za-z]{30,}|npm_\w{36}|[sr]k_live_\w{20,})")
+NOT_SECRET_RE = re.compile(r"(?i)example|dummy|fake|placeholder|redacted|x{4}|0{6}|1234567|abcdefg")
+
+
+def secrets_in(text):
+    """The key-like strings in `text`: by the formats of providers, so an ordinary identifier is none."""
+    return [m.group(0) for m in SECRET_RE.finditer(text or "") if not NOT_SECRET_RE.search(m.group(0))]
+
+
+def ready_to_commit(args):
+    """Run what `done` still needs, the lock and the verify, instead of naming the commands: an agent that lost its
+    context does not know which of them it had done. None when the task can be committed, else the exit code."""
     store = load_store()
-    repo = store.repo
+    with locked(store) as (st, cfg):
+        t = require_active(st)
+        lines = []
+        if not is_locked(t) and not args.no_lock:
+            lines = lock_tests(store, t)
+            store.save()
+        tree = snapshot(store.repo, cfg)[0]
+        ready = t.get("verified_full") and verified_changes_since(store, t, tree) is not None
+    out(lines)
+    if ready:
+        return None
+    rc = cmd_verify(argparse.Namespace(quick=False, fresh=False, inside_done=True))
+    if rc:
+        print("NOT COMMITTED: %s is not done until its verify passes." % t["id"])
+        footer(load_store())
+    return rc or None
+
+
+def cmd_done(args):
+    rc = ready_to_commit(args)
+    if rc:
+        return rc
+    store = load_store()
+    repo, begun = store.repo, []
     with locked(store) as (st, cfg):
         t = require_active(st)
         cur_tree, big = snapshot(repo, cfg)
@@ -5896,13 +5984,15 @@ def cmd_done(args):
         added_list = [norm_rel(repo.root, a) for a in args.add or []]
         # Untracked files to commit: new ones, and ones that existed before but are in the task's scope.
         new_untracked = [p for s, p in changes if s != "D" and p not in tracked and (
-            (s == "A" and p not in pre_untracked) or match_any(p, t["scope"]))]
-        junk = [p for p in new_untracked if not (match_any(p, t["scope"]) or is_test(p, cfg) or p in added_list)]
+            (s == "A" and p not in pre_untracked) or match_any(p, t["scope"]) or p in added_list)]
+        junk = [p for p in new_untracked if not (match_any(p, t["scope"]) or is_test(p, cfg) or p in added_list
+                                                 or COMPANION_RE.search(p))]
         if junk:
             refuse("Untracked files created during %s are not in its scope: %s" % (t["id"], ", ".join(junk[:10])),
                    "Delete them, move scratch work into .sci/scratch/, or include them: .sci/sci done -m \"...\" --add <file>")
-        outside = [p for s, p in changes if t["scope"] and not is_test(p, cfg) and not match_any(p, t["scope"])
-                   and p not in added_list and not (s != "A" and is_doc(p, cfg))]
+        added = set(p for s, p in changes if s == "A")
+        outside = [p for p in out_of_scope(store, t, [p for _, p in changes]) if p not in added_list
+                   and (p in added or not is_doc(p, cfg))]
         if outside and not args.allow_outside:
             refuse("Changes outside %s's scope: %s" % (t["id"], ", ".join(outside[:10])),
                    "Revert them (`.sci/sci restore --paths <file>`), or justify: .sci/sci done -m \"...\" --allow-outside \"<why>\"")
@@ -5911,7 +6001,7 @@ def cmd_done(args):
             notes.append("Only documentation, comments or layout changed since verify (%s); the verification "
                          "still holds."
                          % ", ".join(doc_only[:5]))
-        dbg, prints = [], []
+        dbg, prints, keys = [], [], []
         for s, p in changes:
             if s == "D":
                 continue
@@ -5921,8 +6011,16 @@ def cmd_done(args):
                         dbg.append("%s: %s" % (p, trunc(ln.strip(), 80)))
                     elif PRINT_RE.search(ln) and not is_test(p, cfg):
                         prints.append(p)
+                    keys += ["%s (%s...)" % (p, k[:7]) for k in secrets_in(ln)]
         if dbg:
-            refuse("Debugger statements left in the change: " + "; ".join(dbg[:5]), "Remove them, then .sci/sci verify.")
+            refuse("Debugger statements left in the change: " + "; ".join(dbg[:5]), "Remove them, then .sci/sci done.")
+        if keys and not args.allow_secret:
+            refuse("This looks like a key or password: %s. A commit keeps it in the history for good."
+                   % ", ".join(sorted(set(keys))[:4]),
+                   "Read it from an environment variable or an ignored file instead, then .sci/sci done. If it is no real "
+                   "secret: .sci/sci done --allow-secret \"<why>\"")
+        if keys:
+            add_review(st, t["id"], "secret", "%s: %s" % (", ".join(sorted(set(keys))[:4]), args.allow_secret))
         if args.allow_outside and outside:
             add_review(st, t["id"], "outside-scope", "%s: %s" % (", ".join(outside), args.allow_outside))
         if args.no_lock and not is_locked(t):
@@ -5940,7 +6038,7 @@ def cmd_done(args):
             if pre_dirty:
                 notes.append("Committed files that already had uncommitted edits before the task: " + ", ".join(pre_dirty))
             if to_commit:
-                msg = args.message.strip()
+                msg = (args.message or t["title"]).strip()
                 if "[%s]" % t["id"] not in msg:
                     msg += " [%s]" % t["id"]
                 body = ["", "Task %s: %s" % (t["id"], t["title"]), "Verified: %s" % t["verify"]]
@@ -5956,6 +6054,10 @@ def cmd_done(args):
                 if p.returncode != 0:
                     for chunk in chunked(new_untracked, 200):  # leave the user's index as it was
                         git(repo.root, ["rm", "-q", "--cached", "--ignore-unmatch", "--"] + chunk, check=False)
+                    if re.search(r"(?i)tell me who you are|empty ident name|unable to auto-detect email", p.stdout + p.stderr):
+                        refuse("git does not know whose commits these are (no user.name or user.email here).",
+                               "Ask the human which name and e-mail to use, then: git config user.name \"<name>\" && git "
+                               "config user.email \"<e-mail>\" && .sci/sci done")
                     refuse("git commit failed (pre-commit hook?):\n" + trunc((p.stdout + p.stderr)[-1500:], 1500),
                            "Fix what the hook reports, run `.sci/sci verify`, then `.sci/sci done` again.")
                 commit = head_sha(repo)
@@ -6035,7 +6137,10 @@ def cmd_done(args):
         drop_refs(repo, t["id"])
         if st.get("now") and st["now"].get("task") == t["id"]:
             st["now"] = None
-        store.log("DONE", task=t["id"], msg=args.message, commit=commit, files=paths)
+        store.log("DONE", task=t["id"], msg=args.message or t["title"], commit=commit, files=paths)
+        nxt = next_eligible(st) if not left else None
+        if nxt:  # work done between two tasks belongs to none: nothing checks it and no commit has it
+            begun = ["Started the next task:"] + begin_task(store, nxt)
         store.save()
     print("DONE %s: %s%s" % (t["id"], t["title"], (" | commit %s" % commit[:10]) if commit else ""))
     print("  files: " + (", ".join(paths[:12]) + (" ..." if len(paths) > 12 else "") if paths else "(no changes)"))
@@ -6048,6 +6153,7 @@ def cmd_done(args):
         print("  note: " + n)
     if big:
         print("  note: large untracked files remain: " + ", ".join(p for p, _ in big[:5]))
+    out(begun)
     footer(store)
     return 0
 
@@ -7015,9 +7121,10 @@ def build_parser():
     s = sub.add_parser("cancel")
     s.set_defaults(fn=cmd_cancel)
     s = sub.add_parser("done")
-    s.add_argument("-m", "--message", required=True)
+    s.add_argument("-m", "--message", default="")
     s.add_argument("--add", action="append")
     s.add_argument("--allow-outside")
+    s.add_argument("--allow-secret")
     s.add_argument("--no-lock")
     s.add_argument("--no-commit", action="store_true")
     s.set_defaults(fn=cmd_done)
@@ -7129,11 +7236,12 @@ def command_name(args):
 def is_runner(args):
     """Commands that run project commands: they go to a background worker and hold the run lock."""
     c = command_name(args)
-    return c in ("check", "verify", "run", "baseline") or (c == "golden" and args.action in ("add", "update", "check"))
+    return c in ("check", "verify", "done", "run", "baseline") or (
+        c == "golden" and args.action in ("add", "update", "check"))
 
 
 def needs_run_lock(args):
-    return is_runner(args) or command_name(args) in ("done", "restore", "lock", "unlock", "task start", "task block")
+    return is_runner(args) or command_name(args) in ("restore", "lock", "unlock", "task start", "task block")
 
 
 def split_run_options(args):

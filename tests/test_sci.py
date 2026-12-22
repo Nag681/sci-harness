@@ -317,8 +317,12 @@ class TestPlanning(unittest.TestCase):
         rc, out = sb.sci("task", "start", "T2")
         self.assertEqual(rc, 2)
         self.assertIn("depends on unfinished T1", out)
+        sb.ok("task", "add", "notes", "--verify", "true", "--scope", "NOTES.md")
         sb.ok("task", "start")
-        rc, out = sb.sci("task", "start", "T2")
+        sb.ok("task", "start", "T3")  # nothing happened in T1 yet
+        self.assertEqual([t["status"] for t in sb.state()["tasks"]], ["todo", "todo", "active"])
+        sb.write("NOTES.md", "one\n")
+        rc, out = sb.sci("task", "start", "T1")
         self.assertEqual(rc, 2)
         self.assertIn("already active", out)
 
@@ -435,24 +439,33 @@ class TestLoop(unittest.TestCase):
         self.assertEqual(sb.read("tests/test_rk2.py"), original)
         self.assertNotIn("Guard", sb.state()["next"])
 
-    def test_done_refuses_unverified_and_changed_after_verify(self):
+    def test_done_locks_verifies_and_commits_only_what_passed(self):
         sb = Sandbox(self)
         sb.init()
         sb.add_rk2_task()
+        sb.ok("task", "add", "scale", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
         sb.ok("task", "start")
         sb.write_rk2_test()
         sb.sci("check")
-        sb.ok("lock")
+        sb.write_rk2(good=False)
+        head = sb.git("rev-parse", "HEAD")
+        rc, out = sb.sci("done", "-m", "x")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Locked for T1: tests/test_rk2.py", out)
+        self.assertIn("NOT COMMITTED: T1 is not done", out)
+        self.assertEqual(sb.git("rev-parse", "HEAD"), head)
         sb.write_rk2()
-        rc, out = sb.sci("done", "-m", "x")
-        self.assertEqual(rc, 2)
-        self.assertIn("not verified", out)
         sb.ok("verify")
-        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\nLATE_EDIT = 1\n")
+        sb.write("pkg/core.py", sb.read("pkg/core.py").replace("0.5 * dt * (k1 + k2)", "dt * k1"))  # after the PASS
+        self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         rc, out = sb.sci("done", "-m", "x")
-        self.assertEqual(rc, 2)
-        self.assertIn("not verified on the current files", out)
-        self.assertIn("Files changed since the last verify", sb.ok("resume"))
+        self.assertEqual((rc, sb.git("rev-parse", "HEAD")), (1, head), out)
+        sb.write_rk2()
+        out = sb.ok("done")
+        self.assertLess(out.index("VERIFY PASS"), out.index("DONE T1"))
+        self.assertIn("Add rk2 integrator [T1]", sb.git("log", "-1", "--format=%s"))  # no -m: the task's title
+        self.assertIn("Started the next task:\nT2 [active] scale", out)
+        self.assertEqual(sb.state()["active"], "T2")
 
     def test_done_refuses_junk_and_out_of_scope(self):
         sb = Sandbox(self)
@@ -493,18 +506,74 @@ class TestLoop(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("Debugger statements", out)
 
-    def test_done_without_lock_refused_unless_justified(self):
+    def test_done_without_a_test_to_lock(self):
         sb = Sandbox(self)
         sb.init()
         sb.ok("task", "add", "readme", "--verify", "grep -q RK2 README.md", "--scope", "README.md")
+        sb.ok("task", "add", "more", "--verify", "sh -c 'exec %s -k scale'" % UT, "--scope", "README.md")
         sb.ok("task", "start")
         sb.write("README.md", "RK2 integrator\n")
-        sb.ok("verify")
-        rc, out = sb.sci("done", "-m", "docs")
-        self.assertEqual(rc, 2)
-        self.assertIn("Nothing is locked", out)
-        sb.ok("done", "-m", "docs", "--no-lock", "doc-only task, grep is the check")
+        self.assertIn("Nothing to lock for T1", sb.ok("done", "-m", "docs"))
         self.assertEqual(sb.state()["review"][-1]["kind"], "no-lock")
+        rc, out = sb.sci("done", "-m", "docs")  # T2 runs tests, but which?
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no test file was found", out)
+        sb.ok("done", "-m", "docs", "--no-lock", "selected by name, in every file")
+        self.assertIn("selected by name", sb.state()["review"][-1]["msg"])
+
+    def test_done_names_the_real_problem(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.ok("task", "add", "k", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        key = "ghp_" + "aB3dE6fG" * 5
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTOKEN = '%s'\n" % key)
+        rc, out = sb.sci("done")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("looks like a key or password: pkg/core.py (ghp_aB3...)", out)
+        self.assertNotIn(key, out)
+        for fake in ("AKIAIOSFODNN7EXAMPLE", "sk-loading-spinner-container-wrapper", "ghp_" + "x" * 36):
+            self.assertEqual(sci.secrets_in("k = '%s'" % fake), [])
+        sb.write("pkg/core.py", sb.read("pkg/core.py").replace(key, "x"))
+        for k in ("user.name", "user.email"):
+            sb.git("config", "--unset", k)
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "EMAIL": "", "HOME": sb.tmp}
+        sb.git("config", "user.useConfigOnly", "true")
+        rc, out = sb.sci("done", env=env)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("git does not know whose commits these are", out)
+        self.assertNotIn("hook", out)
+
+    def test_files_of_the_human_and_lock_files_need_no_excuse(self):
+        sb = Sandbox(self)
+        sb.write("notes.txt", "first request\n")
+        sb.write("Cargo.lock", "# lock\n")
+        sb.git("add", "Cargo.lock")
+        sb.git("commit", "-q", "-m", "lock file")
+        sb.init()
+        sb.ok("task", "add", "k", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nK = 1\n")
+        sb.write("Cargo.lock", "# lock 2\n")
+        sb.write(".gitignore", "out/\n")
+        sb.ok("verify")
+        sb.write("notes.txt", "second request\n")  # the human's file: neither unverified, nor out of scope
+        self.assertIn("NEXT: Verified", sb.ok("resume"))
+        out = sb.ok("done")
+        self.assertNotIn("VERIFY", out)
+        self.assertEqual(sb.git("show", "--name-only", "--format=", "HEAD").split(), [".gitignore", "Cargo.lock", "pkg/core.py"])
+        self.assertEqual(sb.state()["review"], [r for r in sb.state()["review"] if r["kind"] == "no-lock"])
+
+    def test_a_large_change_is_said_once_per_doubling(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "k", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        said = []
+        for n in (300, 450, 500, 1000):
+            sb.write("pkg/core.py", CORE + "".join("A%d = %d\n" % (k, k) for k in range(n)))
+            said.append("DIFF LARGE" in sb.ok("check"))
+        self.assertEqual(said, [False, True, False, True])
 
     def test_lock_never_locks_the_file_the_task_changes(self):
         sb = Sandbox(self)
@@ -518,7 +587,7 @@ class TestLoop(unittest.TestCase):
         rc, out = sb.sci("check")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("GUARD", out)
-        self.assertIn("Checks pass", sb.state()["next"])
+        self.assertIn("Check passes", sb.state()["next"])
         sb.ok("verify")
         sb.ok("done", "-m", "docs: demo uses rk2")  # no --no-lock needed
         self.assertEqual(sb.state()["review"][-1]["kind"], "no-lock")
@@ -858,20 +927,16 @@ class TestReuse(unittest.TestCase):
             "    return x * k", "    return (x\n            * k)  # k scales")
         sb.write("pkg/core.py", relaid)
         out = sb.ok("resume")
-        self.assertIn('NEXT: Verified. Run `.sci/sci done -m "<summary>"`', out)
+        self.assertIn("NEXT: Verified. Run `.sci/sci done", out)
         sb.write("pkg/core.py", relaid.replace("    return (x", '    """Return x times k."""\n    return (x'))
-        rc, out = sb.sci("done", "-m", "tune")
-        self.assertEqual(rc, 2, out)
-        self.assertIn("not verified on the current files", out)
+        self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("pkg/core.py", relaid)
         sb.write("tests/test_core.py", "# a comment in a locked test\n" + TEST_CORE)
-        rc, out = sb.sci("done", "-m", "tune")
-        self.assertEqual(rc, 2, out)
+        self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("tests/test_core.py", TEST_CORE)
         if not WINDOWS:
             os.chmod(str(sb.root / "pkg" / "core.py"), 0o755)
-            rc, out = sb.sci("done", "-m", "tune")
-            self.assertEqual(rc, 2, out)
+            self.assertNotIn("NEXT: Verified", sb.ok("resume"))
             os.chmod(str(sb.root / "pkg" / "core.py"), 0o644)
         out = sb.ok("done", "-m", "tune")
         self.assertIn("comments or layout", out)
@@ -883,9 +948,7 @@ class TestReuse(unittest.TestCase):
             sb = Sandbox(self)
             self._tune_verified(sb, verify)
             sb.write("pkg/core.py", "# a comment\n" + CORE)
-            rc, out = sb.sci("done", "-m", "tune")
-            self.assertEqual(rc, 2, out)
-            self.assertIn("not verified on the current files", out)
+            self.assertNotIn("NEXT: Verified", sb.ok("resume"))
 
     def test_with_goldens_comments_must_keep_line_numbers(self):
         sb = Sandbox(self)
@@ -895,8 +958,7 @@ class TestReuse(unittest.TestCase):
         for c in (("task", "start"), ("check",), ("lock",), ("verify",)):
             sb.ok(*c)
         sb.write("pkg/core.py", "# moves every line down\n" + CORE)
-        rc, out = sb.sci("done", "-m", "tune")
-        self.assertEqual(rc, 2, out)
+        self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("pkg/core.py", CORE.replace("    return x * k", "    return x * k  # same line"))
         self.assertIn("comments or layout", sb.ok("done", "-m", "tune"))
 
@@ -932,9 +994,7 @@ class TestReuse(unittest.TestCase):
         self._rk2_checked(sb)
         sb.ok("verify")
         sb.write("NOTES.md", "numbers and more\n")
-        rc, out = sb.sci("done", "-m", "feat: rk2")
-        self.assertEqual(rc, 2, out)
-        self.assertIn("not verified on the current files", out)
+        self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("NOTES.md", "numbers\n")
         sb.write("README.md", "# demo\n\nNow with rk2.\n")
         out = sb.ok("done", "-m", "feat: rk2")
@@ -3032,9 +3092,8 @@ class TestLockHoles(unittest.TestCase):
         sb.ok("check")
         sb.ok("verify")
         sb.ok("task", "amend", "T1", "--verify", "%s tests.test_rk2 tests.test_core -q" % UT, "--reason", "core too")
-        rc, out = sb.sci("done", "-m", "feat: rk2")
-        self.assertEqual(rc, 2, out)
-        self.assertIn("not verified", out)
+        self.assertIsNone(sb.state()["tasks"][0]["verified_tree"])
+        self.assertIn("PASS task T1: exit 0", sb.ok("done", "-m", "feat: rk2"))
 
     def test_ignored_or_oversized_is_not_deleted(self):
         sb = Sandbox(self)
