@@ -182,6 +182,7 @@ Your agent runs these from the repository root as `.sci/sci <command>`; `.sci/sc
 | `build_cmd` | none | rebuilds when a file matching `build_globs` changes (e.g. `maturin develop`) |
 | `background`, `wait_secs` | `true`, `100` | background runs; seconds before `STILL RUNNING` |
 | `check_timeout`, `verify_timeout` | `900`, `3600` | seconds before a run is stopped |
+| `verify_budget` | `600` | seconds that slow checks of earlier tasks may add to one verify; the slowest one beyond that waits, unless this task touched its files. It runs after at most 3 tasks and in the final verify. `0`: no limit |
 | `commit` | `true` | `done` commits; `false` writes a patch instead |
 | `shell` | bash (Git Bash on Windows) | the shell for task commands: a path, `cmd`, `powershell` or `pwsh` |
 | `test_globs`, `doc_globs`, `build_globs`, `ignore_globs` | many | which files are tests, docs and build inputs, and which sci ignores |

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import collections
 import contextlib
 import datetime as _dt
 import difflib
@@ -78,6 +79,7 @@ DEFAULT_CONFIG = {
     "wait_secs": 100,
     "check_timeout": 900,
     "verify_timeout": 3600,
+    "verify_budget": 600,
     "tail_lines": 25,
     "max_diff_lines": 400,
     "snapshot_max_kb": 512,
@@ -2405,14 +2407,23 @@ def step_fp(store, tree, cmd):
     return sha256_text(fp + "\0" + build) if build else fp
 
 
+def reuse_blocker(cmd):
+    """The word of a command that keeps sci from reusing its PASS, because it can name something outside the repository
+    that changes unseen, or None. The program itself may come from anywhere (`../venv/bin/python -m pytest`)."""
+    root, s = _ROOT[0] if _ROOT else None, simple_cmd(cmd)
+    folder, toks = (s.dir, ["%s=%s" % e for e in s.env] + list(s.words[1:])) if s else (".", verify_tokens(cmd))
+    for k, tok in enumerate(toks):
+        name = re.match(r"^(\w+)=", tok)
+        if (name and name.group(1) in PLUMBING_ENV) or (not s and not name and (k == 0 or toks[k - 1] in ("&&", ";"))):
+            continue
+        v = tok.split("=", 1)[-1] if tok.startswith("-") or name else tok
+        if v.startswith(("~", "$")) or (("/" in v or v == "..") and inside_repo(root, folder, v) is None):
+            return tok
+    return None
+
+
 def cacheable(cmd):
-    """Reuse a PASS only for commands that read nothing outside the repository except the program itself
-    (`../venv/bin/python -m pytest` qualifies; `test -s ../data/run.h5` does not)."""
-    for tok in verify_tokens(cmd)[1:]:
-        v = tok.split("=", 1)[-1] if tok.startswith("-") else tok
-        if v == ".." or v.startswith(("../", "/", "~", "$")) or re.match(r"^[A-Za-z]:/", v):
-            return False
-    return True
+    return reuse_blocker(cmd) is None
 
 
 _ENV_MEMO = {}
@@ -2422,19 +2433,22 @@ def env_stamp(root, cmd):
     """When the packages a check's program can import last changed ('' if sci cannot tell): the change times of
     the site-packages folders of the program's virtualenv or conda environment, or of a plain interpreter's own
     site folders. Installing, upgrading or removing a package changes them, so an earlier PASS is not reused."""
-    toks = verify_tokens(cmd)
+    s = simple_cmd(cmd)
+    toks = list(s.words) if s else verify_tokens(cmd)
     while toks and re.match(r"^\w+=", toks[0]):
         toks = toks[1:]
     if not toks:
         return ""
-    prog = toks[0]
-    if prog in _ENV_MEMO:
-        return _ENV_MEMO[prog]
-    root, envs, sites = Path(root), [], []
+    prog, search = toks[0], (s.path if s else None)
+    search = re.sub(r"\$PATH\b|\$\{PATH\}", lambda _: os.environ.get("PATH", ""), search) if search else None
+    memo = (prog, search, s.dir if s else ".")
+    if memo in _ENV_MEMO:
+        return _ENV_MEMO[memo]
+    root, envs, sites = Path(root) / memo[2], [], []
     if prog in ("uv", "poetry", "pipenv", "pdm", "rye", "hatch", "pixi"):
         envs = [root / ".venv", root / "venv"] + sorted((root / ".pixi" / "envs").glob("*"))
     else:
-        found = prog if "/" in prog or "\\" in prog else shutil.which(prog)
+        found = prog if "/" in prog or "\\" in prog else shutil.which(prog, path=search)
         exe = Path(found) if found else None
         if exe is not None and not exe.is_absolute():
             exe = root / exe
@@ -2454,8 +2468,8 @@ def env_stamp(root, cmd):
     for s in sites:
         with contextlib.suppress(OSError):
             marks.append("%s=%d" % (s, s.stat().st_mtime_ns))
-    _ENV_MEMO[prog] = sha256_text("\n".join(marks))[:12] if marks else ""
-    return _ENV_MEMO[prog]
+    _ENV_MEMO[memo] = sha256_text("\n".join(marks))[:12] if marks else ""
+    return _ENV_MEMO[memo]
 
 
 def cached_pass(st, key, fp, env=""):
@@ -2523,6 +2537,107 @@ def cmd_words(cmd):
     if not toks or re.match(r"^\w+=", toks[0]) or any(t and all(c in "();<>|&" for c in t) for t in toks):
         return None
     return toks
+
+
+_ASSIGN = r"""\w+=(?:'[^']*'|"[^"]*"|\\.|[^\s;&|<>()'"\\])*"""
+PREFIX_RE = re.compile(r"""\s*(?:cd\s+(?:'[^']*'|"[^"]*"|[^\s;&|<>()'"]+)\s*&&\s*|export(?:\s+%s)+\s*&&\s*|(?:env\s+)?%s\s+)*"""
+                       % (_ASSIGN, _ASSIGN))
+# Variables that say where tools and build output live, or how output looks: never which tests run or how they build.
+PLUMBING_ENV = frozenset("PATH CARGO_TARGET_DIR CARGO_HOME RUSTUP_HOME TMPDIR TEMP TMP RUST_BACKTRACE RUST_LIB_BACKTRACE "
+                         "CARGO_TERM_COLOR CARGO_TERM_PROGRESS_WHEN CARGO_BUILD_JOBS NO_COLOR FORCE_COLOR CLICOLOR "
+                         "CLICOLOR_FORCE PY_COLORS TERM COLUMNS PYTHONUNBUFFERED PYTHONDONTWRITEBYTECODE".split())
+# A check that is one plain command: its folder inside the repository, the variables that can change its result, the
+# PATH it sets, its words, and the text before them (`cd DIR && NAME=value `).
+SimpleCmd = collections.namedtuple("SimpleCmd", "dir env path words prefix")
+
+
+def inside_repo(root, folder, p):
+    """Repo-relative path of `p` as a command in `folder` sees it, or None when it is outside or only the shell knows."""
+    p = p.replace("\\", "/") if WINDOWS else p
+    if "$" in p or "`" in p or p.startswith("~") or (not root and p.startswith("/")) or re.match(r"^[A-Za-z]:/", p) and not WINDOWS:
+        return None
+    base = os.path.realpath(str(root)) if root else "/repo"
+    full = os.path.realpath(p) if os.path.isabs(p) else os.path.normpath(os.path.join(base, folder, p))
+    try:
+        rel = Path(os.path.relpath(full, base)).as_posix()
+    except ValueError:  # another drive
+        return None
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def simple_cmd(cmd):
+    """`cmd` as a SimpleCmd; None when it has other shell operators, leaves the repository, or has words whose value
+    only the shell knows."""
+    return _simple_cmd(cmd or "", str(_ROOT[0]) if _ROOT else None)
+
+
+@functools.lru_cache(maxsize=4096)
+def _simple_cmd(cmd, root):
+    at = PREFIX_RE.match(cmd).end()
+    prefix, words = cmd[:at], cmd_words(re.sub(r"\s+2>&1\s*$", "", cmd[at:]))
+    if not words:
+        return None
+    folder, env, path, toks, i = ".", {}, None, shell_words(prefix) or [], 0
+    while i < len(toks):
+        if toks[i] == "cd":
+            folder = inside_repo(root, folder, toks[i + 1])
+            if folder is None:
+                return None
+            i += 2
+        elif "=" in toks[i]:
+            k, v = toks[i].split("=", 1)
+            if k == "PATH":
+                path = v
+            elif k not in PLUMBING_ENV:
+                env[k] = v
+        i += 1
+    norm = []
+    for w in words:
+        if "$" in w or "`" in w or w.startswith("~"):
+            return None
+        head, v = w.split("=", 1) if w.startswith("-") and "=" in w else ("", w)
+        if os.path.isabs(v):
+            rel = inside_repo(root, ".", v)
+            if rel is not None:
+                w = (head + "=" if head else "") + Path(os.path.relpath(rel, folder)).as_posix()
+        norm.append(w)
+    return SimpleCmd(folder, tuple(sorted(env.items())), path, tuple(norm), prefix)
+
+
+def join_words(words):
+    return " ".join(shlex.quote(w) for w in words)
+
+
+def canon(cmd):
+    """One spelling for commands that run the same thing: `cd /repo/sub && PATH=... cargo test` is `cd sub && cargo test`."""
+    s = simple_cmd(cmd)
+    if s is None:
+        return (cmd or "").strip()
+    return ("" if s.dir == "." else "cd %s && " % shlex.quote(s.dir)) + "".join(
+        "%s=%s " % (k, shlex.quote(v)) for k, v in s.env) + join_words(s.words)
+
+
+def cmd_core(cmd):
+    """(`cd DIR && NAME=value ` or "", the plain command after it, its folder)."""
+    s = simple_cmd(cmd)
+    return (s.prefix, join_words(s.words), s.dir) if s and s.prefix.strip() else ("", cmd, ".")
+
+
+_SUB_MEMO = {}
+
+
+def files_in(files, folder):
+    """The paths of `files` under `folder`, as a command there sees them."""
+    if folder == ".":
+        return files
+    memo = _SUB_MEMO.get((id(files), folder))
+    if memo is None or memo[0] is not files:
+        pre = folder + "/"
+        memo = (files, {p[len(pre):]: v for p, v in dict(files).items() if p.startswith(pre)})
+        if len(_SUB_MEMO) > 20:
+            _SUB_MEMO.clear()
+        _SUB_MEMO[(id(files), folder)] = memo
+    return memo[1]
 
 
 def parse_test_cmd(cmd):
@@ -2731,6 +2846,10 @@ def suite_covers(suite, cmd, files, ini, baseline):
 def narrow_suite(cmd, failing, files):
     """A command that reruns only the `failing` tests of suite `cmd` (pytest node ids, or unittest ids that import
     from the repo root), or None when sci cannot build one that selects exactly those tests."""
+    prefix, core, folder = cmd_core(cmd)
+    if prefix:
+        res = narrow_suite(core, failing, files_in(files, folder))
+        return prefix + res if res else None
     spec = parse_test_cmd(cmd)
     toks = cmd_words(cmd)
     if not spec:
@@ -2845,9 +2964,6 @@ def narrow_cargo(cmd, failing):
 # run nor how they build (quietv ones take a value).
 # skip: flags that leave tests out of a suite.
 RUNNERS = [
-    {"start": [["cargo", "test"]], "value": set(), "flags": {"--", "--exact"}, "words": "filter",
-     "quiet": {"-q", "--quiet", "-v", "--verbose", "--nocapture", "--show-output", "--no-fail-fast"}, "quietv": set(),
-     "skip": {"--exclude", "--skip"}},
     {"start": [["go", "test"]], "value": {"-run"}, "flags": set(), "words": "package",
      "quiet": {"-v", "-count", "-json"}, "quietv": set(), "skip": {"-skip"}},
     {"start": [["ctest"]], "value": {"-R", "--tests-regex"}, "flags": set(), "words": None,
@@ -2904,6 +3020,177 @@ def runner_args(r, words):
     return res
 
 
+CARGO_QUIET = {"-q", "--quiet", "-v", "--verbose", "--nocapture", "--show-output", "--no-fail-fast", "--offline",
+               "--locked", "--frozen", "--exact", "--"}
+
+
+def cargo_args(words):
+    """What a `cargo test` command selects: packages, `workspace`, targets, test-name filters, and the other options
+    (features, profile ...). None when it leaves something out."""
+    res = {"pkgs": set(), "workspace": False, "targets": set(), "filters": [], "other": []}
+    i = 0
+    while i < len(words):
+        w = words[i]
+        key, eq, val = w.partition("=")
+        if key in ("-p", "--package", "--test", "--bin", "-j", "--jobs", "--color", "--message-format", "--target-dir"):
+            if not eq:
+                i += 1
+                val = words[i] if i < len(words) else ""
+            if key in ("-p", "--package"):
+                res["pkgs"].add(val)
+            elif key in ("--test", "--bin"):
+                res["targets"].add("%s %s" % (key, val))
+        elif w in ("--workspace", "--all"):
+            res["workspace"] = True
+        elif w in ("--lib", "--bins", "--tests", "--doc"):
+            res["targets"].add(w)
+        elif key in ("--exclude", "--skip"):
+            return None
+        elif w in CARGO_QUIET:
+            pass
+        elif w.startswith("-"):
+            res["other"].append(w)
+            if key in ("--features", "-F", "--profile", "--target", "--manifest-path", "--config", "-Z") and not eq:
+                i += 1
+                res["other"].append(words[i] if i < len(words) else "")
+        else:
+            res["filters"].append(w)
+        i += 1
+    return res
+
+
+_CRATES_MEMO = {}
+
+
+def cargo_manifests(root, folder, files):
+    """{package name: (path, text)} of every Cargo.toml in `files`; a workspace root without a package is listed as
+    "Cargo.toml"."""
+    memo = _CRATES_MEMO.get((str(root), folder))
+    if memo and memo[0] is files:
+        return memo[1]
+    res = {}
+    for p in sorted(p for p in files if p == "Cargo.toml" or p.endswith("/Cargo.toml")):
+        text = read_text(Path(root) / folder / p) or ""
+        m = re.search(r"(?ms)^\s*\[package\](.*?)(?=^\s*\[|\Z)", text)
+        name = re.search(r"(?m)^\s*name\s*=\s*[\"']([^\"']+)", m.group(1)) if m else None
+        res[p if not name else name.group(1)] = (p, text)
+    _CRATES_MEMO[(str(root), folder)] = (files, res)
+    return res
+
+
+def cargo_covers(suite, check, files, folder="."):
+    """The names check `cargo test CHECK` selects when `cargo test SUITE` in the same folder surely runs all its tests,
+    else None. A package with features of its own may be built differently next to others, and a target with
+    `test = false` runs only when it is named: neither counts as covered."""
+    a, b = cargo_args(suite), cargo_args(check)
+    if a is None or b is None or a["filters"] or a["other"] != b["other"]:
+        return None
+    if a["targets"] and not (b["targets"] and b["targets"] <= a["targets"]):
+        return None
+    if (a["pkgs"], a["workspace"]) != (b["pkgs"], b["workspace"]) or (b["targets"] and not a["targets"]):
+        root = _ROOT[0] if _ROOT else None
+        if root is None:
+            return None
+        crates = cargo_manifests(root, folder, files)
+        top = next((n for n, (p, _) in crates.items() if p == "Cargo.toml"), None)
+        text = crates[top][1] if top else ""
+        virtual = top == "Cargo.toml"
+        if re.search(r"(?m)^\s*default-members\s*=", text) and not a["pkgs"] and not a["workspace"]:
+            return None
+        whole = a["workspace"] or (virtual and not a["pkgs"])
+        if b["workspace"] or (virtual and not b["pkgs"]):
+            names = set(n for n in crates if n != "Cargo.toml") if whole else None
+        else:
+            names = b["pkgs"] or {top}
+            if not whole and not names <= (a["pkgs"] or {top}):
+                names = None
+        if names is None or any(n not in crates for n in names):
+            return None
+        texts = [crates[n][1] for n in names]
+        if (a["pkgs"], a["workspace"]) != (b["pkgs"], b["workspace"]) and len(names) < len(crates) and any(
+                re.search(r"(?m)^\s*\[features\]|\boptional\s*=\s*true", x) for x in texts):
+            return None
+        if b["targets"] and not a["targets"] and any(re.search(r"(?m)^\s*(?:doc)?test\s*=\s*false", x) for x in texts):
+            return None
+    return b["filters"] or sorted(x.split()[-1] for x in b["targets"] if " " in x) or sorted(b["pkgs"])
+
+
+NODE_TEST_FILE_RE = re.compile(r"(?:^|/)(?:(?:test|test-[^/]*|[^/]*[.\-_]test)|test/(?:.*/)?[^/]+)\.[cm]?[jt]s$")
+
+
+def node_covers(suite, check, files=(), folder="."):
+    """The test files of `node --test CHECK` when `node --test SUITE` surely runs every one of them, else None."""
+    def split(words):
+        paths, other = [], []
+        for w in words:
+            if w.split("=", 1)[0] in ("--test-reporter", "--test-concurrency"):
+                if "=" not in w:
+                    return None
+            elif w.startswith("-"):
+                other.append(w)
+            else:
+                paths.append(w[2:] if w.startswith("./") else w)
+        return paths, other
+    a, b = split(suite), split(check)
+    if not a or not b or not b[0] or a[1] != [x for x in b[1] if not x.startswith("--test-name-pattern=")]:
+        return None
+    if any(x.startswith(("--test-name-pattern", "--test-skip-pattern", "--test-only", "--test-shard")) for x in a[1]):
+        return None
+    for p in b[0]:
+        if "*" in p or not (any(glob_re(x).match(p) for x in a[0]) if a[0] else
+                            NODE_TEST_FILE_RE.search(p) and "node_modules/" not in p):
+            return None
+    return b[0]
+
+
+def script_cmd(s):
+    """`npm test` (yarn, pnpm, bun run) as the plain command that package.json's "test" script holds, else `s` itself.
+    None when the script is more than one plain command."""
+    w = list(s.words)
+    if w[:1] in (["npm"], ["pnpm"], ["yarn"], ["bun"]) and (
+            w[1:2] in (["test"], ["t"]) and w[0] != "bun" or w[1:3] == ["run", "test"]):
+        rest = w[3:] if w[1] == "run" else w[2:]
+        rest = rest[1:] if rest[:1] == ["--"] else rest if w[0] != "npm" else [x for x in rest if x not in ("-s", "--silent")]
+        try:
+            scripts = json.loads(read_text(Path(_ROOT[0]) / s.dir / "package.json") or "{}").get("scripts") or {}
+        except (ValueError, AttributeError, IndexError):
+            return None
+        inner = simple_cmd(scripts.get("test") or "")
+        if inner is None or inner.dir != "." or scripts.get("pretest") or scripts.get("posttest"):
+            return None
+        w = list(inner.words) + rest
+        s = s._replace(env=tuple(sorted(dict(s.env, **dict(inner.env)).items())))
+        w = ["npx"] + w if w[0] in ("jest", "vitest") else w
+    if w[:2] in (["npx", "vitest"], ["yarn", "vitest"], ["pnpm", "vitest"], ["bunx", "vitest"]) and (
+            len(w) == 2 or w[2].startswith("-") or "--run" in w):
+        w = w[:2] + ["run"] + [x for x in w[2:] if x != "--run"]  # without a terminal, vitest runs once
+    return s._replace(words=tuple(w))
+
+
+def covers(by, cmd, files, known=(), ini=None):
+    """(test files, names) that check `cmd` selects when command `by`, in the same folder and with the same variables,
+    surely runs every test it runs; else None. `known`: failures of `by` that are tolerated (the baseline)."""
+    a, b = simple_cmd(by), simple_cmd(cmd)
+    if not a or not b:
+        return ([], []) if by.strip() == cmd.strip() and not known else None
+    if a.dir != b.dir:
+        return None
+    if (a.env, a.words) == (b.env, b.words) and not known:
+        return [], []
+    a, b = script_cmd(a), script_cmd(b)
+    if not a or not b or a.env != b.env:
+        return None
+    sub, by, cmd = files_in(files, a.dir), join_words(a.words), join_words(b.words)
+    suite = parse_test_cmd(by)
+    if suite:
+        if ini is None:
+            ini = pytest_ini(Path(_ROOT[0]) / a.dir) if _ROOT and suite["kind"] == "pytest" else {}
+        tf = suite_covers(suite, cmd, sub, ini, known)
+        return (tf, []) if tf else None
+    keys = runner_covers(by, cmd, known, sub, a.dir)
+    return ([], keys) if keys is not None else None
+
+
 def go_covers(patterns, pkg, files):
     """Whether `go test PATTERNS` tests package `pkg`. A `/...` pattern skips vendor/ and testdata/, directories
     whose names start with . or _, and nested modules (directories with their own go.mod)."""
@@ -2923,7 +3210,7 @@ def go_covers(patterns, pkg, files):
     return False
 
 
-def runner_covers(suite_cmd, cmd, known, files=()):
+def runner_covers(suite_cmd, cmd, known, files=(), folder="."):
     """The selection of check `cmd` (test-name filters, paths, packages) when the suite surely runs every test it
     runs: the same runner with the same options, a suite that selects nothing and a check that only narrows it.
     None otherwise, and when the baseline has failures and the suite stops at a failing target (it might never
@@ -2933,6 +3220,9 @@ def runner_covers(suite_cmd, cmd, known, files=()):
     ts, tt = cmd_words(suite_cmd), cmd_words(cmd)
     if not ts or not tt:
         return None
+    for own, start in ((cargo_covers, ["cargo", "test"]), (node_covers, ["node", "--test"])):
+        if ts[:2] == start:
+            return own(ts[2:], tt[2:], files, folder) if tt[:2] == start else None
     for r in RUNNERS:
         start = next((x for x in r["start"] if ts[:len(x)] == x), None)
         if start:
@@ -4390,7 +4680,8 @@ def cmd_task_amend(args):
             t["title"] = args.title
         if args.verify:
             args.verify, given = bare_cmd(args.verify.strip()), args.verify
-            changes.append("verify: %s -> %s" % (t["verify"], args.verify))
+            same = canon(args.verify) == canon(t["verify"])
+            changes.append("%s -> %s" % ("same verify command" if same else "verify: " + t["verify"], args.verify))
             t["verify"] = args.verify
         if args.inv:
             changes.append("invariants added: " + "; ".join(args.inv))
@@ -4416,7 +4707,7 @@ def cmd_task_amend(args):
             refuse("Nothing to amend.", "Pass --title/--verify/--inv/--drop-inv/--scope/--dep")
         spec_changed = any(c.startswith(("verify", "invariant", "title")) for c in changes)
         t["spec_hash"] = spec_hash(t)
-        if args.verify and t["status"] == "active":
+        if args.verify and t["status"] == "active" and not same:
             # What the old command showed says nothing about the new one.
             t.update({"last_check": None, "verified_tree": None, "verified_full": False, "red": False})
         if spec_changed and (t["status"] in ("active", "done") or t.get("last_check")):
@@ -5017,7 +5308,7 @@ def cmd_check(args):
     if not ok_b:
         lines.append("Build failed; fix the build first.")
     else:
-        job_step("check " + tid, 1, 2 if pend else 1, (st.get("durations") or {}).get("cmd:" + cmd))
+        job_step("check " + tid, 1, 2 if pend else 1, (st.get("durations") or {}).get(cmd_key(cmd)))
         r = run_cmd(store, cmd, "check", tid, int(cfg["check_timeout"]))
         lines += report_run(repo, cfg, r, "check " + tid)
         if pend and r.ok:
@@ -5041,7 +5332,7 @@ def cmd_check(args):
             if built.ok:
                 st["last_build_tree"], st["last_build_cmd"] = cur_tree, build
         if r is not None and not edited:
-            note_result(st, "cmd:" + cmd, cmd_fp, r.ok, r.secs, env)
+            note_result(st, cmd_key(cmd), cmd_fp, r.ok, r.secs, env)
         if p_ok is not None and not edited:
             cur = t.get("pending")
             if cur and cur.get("key") == pend["key"]:
@@ -5068,7 +5359,7 @@ def cmd_check(args):
                                     guard_only=bool(viol) and r is not None and r.ok and p_ok is not False)
             t["last_check"]["pending_failed"] = p_ok is False
             if r is not None and ok:
-                lines += note_ran(st, t, "cmd:" + cmd, r)
+                lines += note_ran(st, t, cmd_key(cmd), r)
         warn = scope_warnings(store, t, cur_tree)
         store.log("CHECK", task=tid, msg="PASS" if ok else "FAIL", run=r.n if r else None, cmd=cmd,
                   strikes=t["strikes"])
@@ -5094,45 +5385,89 @@ def cmd_check(args):
 
 
 def verify_plan(store, t, tree, args):
-    """Steps of a verify, in order, each marked with a reusable PASS if one exists; plus the earlier tasks whose
-    tests the regression suite runs anyway (they get no separate step)."""
+    """The steps of a verify in order, each marked with a reusable PASS if one exists: the task's check, earlier
+    tasks' checks (cheap ones first), goldens, the suite. A check whose tests another step runs anyway gets no step
+    of its own: it is listed in that step's `covers` as (task id, test files, names). Returns (steps, deferred)."""
     st, cfg = store.st, store.cfg
-    steps, covered = [], []
+    steps, late = [], []
+    durs = st.get("durations") or {}
+
+    def step(label, kind, cmd, key, **more):
+        return dict({"label": label, "kind": kind, "cmd": cmd, "key": key, "covers": [],
+                     "est": durs.get(key) or durs.get("cmd:" + cmd) or (durs.get("baseline:" + cmd) if kind == "suite"
+                                                                         else None)}, **more)
     if t:
-        steps.append({"label": "task " + t["id"], "kind": "task", "cmd": t["verify"], "key": "cmd:" + t["verify"],
-                      "tid": t["id"]})
+        steps.append(step("task " + t["id"], "task", t["verify"], cmd_key(t["verify"]), tid=t["id"]))
     if not args.quick:
-        suite_cmd = (cfg.get("regress_cmd") or "").strip()
-        suite = parse_test_cmd(suite_cmd) if suite_cmd else None
-        files = tree_entries(store.repo, tree) if suite_cmd else {}
-        ini = pytest_ini(store.repo.root) if suite and suite["kind"] == "pytest" else {}
+        files = tree_entries(store.repo, tree)
         known = (st.get("baseline") or {}).get("failures") or []
-        seen = set(s["cmd"] for s in steps)
-        for d in st["tasks"]:
-            if d["status"] != "done" or not d.get("verify") or d["verify"] in seen:
-                continue
-            seen.add(d["verify"])
-            tf = suite_covers(suite, d["verify"], files, ini, known) if suite else None
-            keys = runner_covers(suite_cmd, d["verify"], known, files) if suite_cmd and not suite else None
-            if tf or keys is not None:
-                covered.append((d["id"], tf or [], keys or []))
-            else:
-                steps.append({"label": "regression " + d["id"], "kind": "done", "cmd": d["verify"],
-                              "key": "cmd:" + d["verify"], "tid": d["id"]})
+        suite_cmd = (cfg.get("regress_cmd") or "").strip()
+        suite = step("regression suite", "suite", suite_cmd, "suite:%s|%s" % (
+            suite_cmd, sha256_text(json.dumps(sorted(known)))[:12])) if suite_cmd else None
+        checks = [step("regression " + d["id"], "done", d["verify"], cmd_key(d["verify"]), tid=d["id"])
+                  for d in st["tasks"] if d["status"] == "done" and d.get("verify")]
+        for i, s in enumerate(checks):  # oldest first: of two checks that run the same, the newer one stays
+            for by in ([suite] if suite else []) + steps[:1] + checks[i + 1:] + checks[:i]:
+                if by.get("dropped"):
+                    continue
+                hit = covers(by["cmd"], s["cmd"], files, known if by is suite else ())
+                if hit:
+                    by["covers"] += [(s["tid"],) + hit] + s["covers"]
+                    s["dropped"] = True
+                    break
+        checks = sorted((s for s in checks if not s.get("dropped")), key=lambda s: s["est"] or 0)
+        steps += checks
         for name in sorted(st["goldens"]):
             ref = read_text(golden_path(store.repo, name)) or ""
-            steps.append({"label": "golden " + name, "kind": "golden", "name": name,
-                          "cmd": st["goldens"][name].get("cmd") or "", "key": "golden:%s|%s" % (name, sha256_text(ref)[:16])})
-        if suite_cmd:
-            steps.append({"label": "regression suite", "kind": "suite", "cmd": suite_cmd,
-                          "key": "suite:%s|%s" % (suite_cmd, sha256_text(json.dumps(sorted(known)))[:12])})
-    durs = st.get("durations") or {}
+            steps.append(step("golden " + name, "golden", st["goldens"][name].get("cmd") or "",
+                              "golden:%s|%s" % (name, sha256_text(ref)[:16]), name=name))
+        steps += [suite] if suite else []
     for s in steps:
-        s["est"] = durs.get(s["key"]) or (durs.get("baseline:" + s["cmd"]) if s["kind"] == "suite" else None)
         s["fp"], s["env"] = step_fp(store, tree, s["cmd"]), env_stamp(store.repo.root, s["cmd"])
         s["cached"] = (None if args.fresh or not cacheable(s["cmd"])
                        else cached_pass(st, s["key"], s["fp"], s["env"]))
-    return steps, covered
+    if t and not args.quick and not args.fresh:
+        late = defer_slow(store, t, steps, tree)
+        steps = [s for s in steps if s not in late]
+    return steps, late
+
+
+def cmd_key(cmd):
+    """The name under which sci remembers a check's last PASS, duration and number of tests."""
+    return "cmd:" + canon(cmd)
+
+
+def task_files(store, d):
+    """The files other than documentation that finished task `d` changed."""
+    if d.get("files") is None:  # done by an older version: what its commit shows
+        names = git(store.repo.root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", d["commit"]],
+                    check=False).stdout.split("\0") if d.get("commit") else []
+        d["files"] = [p for p in names if p and not is_doc(p, store.cfg)][:2000]
+    return set(d["files"])
+
+
+DEFER_MAX = 3  # finished tasks after which a check that was left out runs again
+
+
+def defer_slow(store, t, steps, tree):
+    """Earlier tasks' checks that this verify leaves for later, the slowest first, until those that may wait are
+    estimated to fit `verify_budget` seconds together. May not wait: a check that takes under 10 s, one whose task
+    changed a file that this task changes, and one that waited for DEFER_MAX tasks. The final verify runs them all."""
+    budget = float(store.cfg.get("verify_budget") or 0)
+    checks = [s for s in steps if s["kind"] == "done" and not s["cached"] and (s["est"] or 0) >= 10]
+    if not budget or sum(s["est"] for s in checks) <= budget:
+        return []
+    mine = set(p for _, p in tree_changes(store.repo, t["start_tree"], tree))
+    owners = {s["tid"]: [find_task(store.st, x) for x in [s["tid"]] + [c[0] for c in s["covers"]]] for s in checks}
+    checks = [s for s in checks if not any(int(d.get("deferred") or 0) >= DEFER_MAX or mine & task_files(store, d)
+                                           for d in owners[s["tid"]] if d)]
+    total, late = sum(s["est"] for s in checks), []
+    for s in sorted(checks, key=lambda s: -s["est"]):
+        if total <= budget:
+            break
+        late.append(s)
+        total -= s["est"]
+    return late
 
 
 def crashed(rc):
@@ -5157,6 +5492,7 @@ def _runner_word(words):
 def stops_early(cmd):
     """Whether suite `cmd` stops at its first failing test, file or target, so tests after a known failure never
     run and a new failure among them would go unseen."""
+    _, cmd, folder = cmd_core(cmd)
     spec = parse_test_cmd(cmd)
     if spec:
         return spec["stop"]
@@ -5169,7 +5505,7 @@ def stops_early(cmd):
                                                   or a.startswith(("--test=", "--bin=")) for a in rest)
         # `--lib` in a workspace means one lib target per crate, and cargo stops at the first failing crate.
         one_package = any(a in ("-p", "--package") or a.startswith("--package=") for a in rest) or not (
-            any(a in ("--workspace", "--all") for a in rest) or cargo_virtual_workspace())
+            any(a in ("--workspace", "--all") for a in rest) or cargo_virtual_workspace(folder=folder))
         return not (one_target and one_package)
     if prog in ("mvn", "mvnw", "./mvnw"):
         return not any(a in ("-fae", "--fail-at-end", "-fn", "--fail-never") for a in rest)
@@ -5184,12 +5520,12 @@ def stops_early(cmd):
 _ROOT = []  # the repository root of this command, once the store is loaded
 
 
-def cargo_virtual_workspace(root=None):
-    """Whether the repository's Cargo.toml is a workspace without a package: plain `cargo test` covers every crate."""
+def cargo_virtual_workspace(root=None, folder="."):
+    """Whether the Cargo.toml in `folder` is a workspace without a package: plain `cargo test` covers every crate."""
     root = root or (_ROOT[0] if _ROOT else None)
     if root is None:
         return False
-    text = read_text(Path(root) / "Cargo.toml") or ""
+    text = read_text(Path(root) / folder / "Cargo.toml") or ""
     return bool(re.search(r"^\s*\[workspace\]", text, re.M)) and not re.search(r"^\s*\[package\]", text, re.M)
 
 
@@ -5197,6 +5533,10 @@ def no_stop_variant(cmd):
     """`cmd` changed to run every test after a failure, or None when sci cannot build that."""
     if not stops_early(cmd):
         return None
+    prefix, core, _ = cmd_core(cmd)
+    if prefix:
+        res = no_stop_variant(core)
+        return prefix + res if res else None
     words = cmd_words(cmd) or []
     spec = parse_test_cmd(cmd)
     out, skip = [], False
@@ -5333,6 +5673,25 @@ def run_pending(store, p, tid):
     return ok, lines, None, r.secs, False
 
 
+def regression_text(st, s):
+    """What to say when an earlier task's check fails: which task, what may have broken it, what may change."""
+    d = find_task(st, s["tid"]) or {}
+    also = [c[0] for c in s.get("covers") or []]
+    L = "REGRESSION: your change broke %s's check%s. Fix the code. Change %s's tests only if they must follow an " \
+        "intended change of this task (`.sci/sci unlock <file> --reason \"...\"`)." % (
+            s["tid"], " (%s run%s the same tests)" % (", ".join(also), "s" if len(also) == 1 else "") if also else "", s["tid"])
+    if d.get("deferred"):
+        last = [x["id"] for x in st["tasks"] if s["tid"] in (x.get("left_out") or []) and x["status"] == "done"]
+        L += " It was left out of the verify of %s, so one of those may have broken it: `git log` shows their commits." \
+             % ", ".join(last[-DEFER_MAX:])
+    return L
+
+
+def fmt_secs(secs):
+    secs = int(round(secs))
+    return "%ds" % secs if secs < 90 else "%d min" % round(secs / 60.0) if secs < 5400 else "%.1f h" % (secs / 3600.0)
+
+
 def cmd_verify(args):
     store = load_store()
     repo = store.repo
@@ -5345,7 +5704,10 @@ def cmd_verify(args):
         fp = code_fp(store, cur_tree)
         viol = run_guard(repo, st, cfg, t, cur_tree)
         build = build_needed(store, cur_tree)
-        steps, covered = verify_plan(store, t, cur_tree, args)
+        steps, late = verify_plan(store, t, cur_tree, args)
+        covered = [c for s in steps if s["kind"] == "suite" for c in s["covers"]]
+
+    t0 = time.time()
 
     # Steps run without the state lock and print as they finish (a background job relays them live).
     def say(ls):
@@ -5353,6 +5715,7 @@ def cmd_verify(args):
             print(ln, flush=True)
 
     ok, results, glast, built, ref, counted, empty = not viol, [], {}, None, cur_tree, [], None
+    edited, outs, rewrote = [], [], []
     if viol:
         say(["FAIL guard: " + fmt_viol(v) for v in viol] + ["GUARD FIX: " + guard_fix_hint(viol)])
     if ok and build:
@@ -5363,6 +5726,15 @@ def cmd_verify(args):
     if ok and covered:
         say(["note: the regression suite runs the tests of %s, so their checks do not run separately."
              % ", ".join(c[0] for c in covered)])
+    for s in steps if ok else []:
+        if s["covers"] and s["kind"] != "suite":
+            say(["note: %s's check runs the tests of %s too, so they get no run of their own."
+                 % (s["tid"], ", ".join(c[0] for c in s["covers"]))])
+    if ok and late:
+        say(["LATER: %s (about %s) waits: this task changed none of its files, and earlier checks together take longer "
+             "than verify_budget (%s). It runs after at most %d tasks and in the final verify."
+             % (", ".join(s["label"] for s in late), fmt_secs(sum(s["est"] or 0 for s in late)),
+                fmt_secs(float(cfg.get("verify_budget") or 0)), DEFER_MAX)])
     for i, s in enumerate(steps if ok else [], 1):
         if s["cached"]:
             say(["PASS %s: reused (passed on identical code %s)" % (s["label"], ago(s["cached"].get("t")))])
@@ -5383,13 +5755,14 @@ def cmd_verify(args):
             elif r.ok:
                 s_ok = True
                 say(report_run(repo, cfg, r, s["label"], quiet_pass=True)[:1])
+                blocker = reuse_blocker(s["cmd"]) if r.secs >= 10 else None
+                if blocker:
+                    say(["  note: runs every time, even on unchanged code: `%s` is outside the repository." % trunc(blocker, 80)])
             else:
                 s_ok = False
                 say(report_run(repo, cfg, r, s["label"]))
                 if s["kind"] == "done":
-                    say(["REGRESSION: your change broke %s's check. Fix the code. Change %s's tests only if they "
-                         "must follow an intended change of this task (`.sci/sci unlock <file> --reason \"...\"`)."
-                         % (s["tid"], s["tid"])])
+                    say([regression_text(st, s)])
             if s_ok:
                 counted.append((s, r))
             elif r.empty:
@@ -5398,7 +5771,12 @@ def cmd_verify(args):
         if not s_ok:
             ok = False
             break
-    edited, outs, rewrote = run_changes(repo, cfg, ref) if results else ([], [], [])
+        if secs >= 5 and i < len(steps):
+            edited, outs, rewrote = run_changes(repo, cfg, ref)
+            if edited:
+                break  # nothing after this can count: say so now, not when the slowest step is done
+    if results and not edited:
+        edited, outs, rewrote = run_changes(repo, cfg, ref)
     lines = []
     with state_lock(repo):
         st, cfg = store.load()
@@ -5424,6 +5802,11 @@ def cmd_verify(args):
             lines += fewer
             if fewer and t and not t.get("unlocked"):  # an unlock already tells the human about the tests
                 add_review(st, t["id"], "fewer-tests", fewer[0].split(". If you", 1)[0].split(": ", 1)[1])
+        for s, s_ok, _ in results if not edited else []:
+            for tid_ in [s.get("tid")] + [c[0] for c in s["covers"]] if s_ok else []:
+                d = find_task(st, tid_) if tid_ else None
+                if d and d.get("deferred"):
+                    d["deferred"] = 0
         for name, last in glast.items():
             if name in st["goldens"] and not edited:
                 st["goldens"][name]["last"] = last
@@ -5437,7 +5820,8 @@ def cmd_verify(args):
         if t:
             if ok:
                 t.update({"verified_tree": cur_tree, "verified_fp": fp, "verified_full": not args.quick,
-                          "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg)})
+                          "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg),
+                          "left_out": [x for s in late for x in [s["tid"]] + [c[0] for c in s["covers"]]]})
                 if not args.quick:
                     t["pending"] = None
                 lc = t.get("last_check")
@@ -5452,7 +5836,8 @@ def cmd_verify(args):
         st["last_verify"] = {"t": now_iso(), "ok": ok, "task": tid, "quick": bool(args.quick), "tree": cur_tree,
                              "fp": fp}
         store.log("VERIFY", task=tid, msg="PASS" if ok else "FAIL", quick=bool(args.quick),
-                  reused=len([s for s in steps if s["cached"]]), covered=[c[0] for c in covered])
+                  reused=len([s for s in steps if s["cached"]]), later=[s["tid"] for s in late],
+                  covered=[c[0] for s in steps for c in s["covers"]], secs=round(time.time() - t0, 1))
         warn = scope_warnings(store, t, cur_tree) if t else []
         store.save(cur_tree)
     out(lines)
@@ -5545,8 +5930,9 @@ def cmd_done(args):
                     msg += " [%s]" % t["id"]
                 body = ["", "Task %s: %s" % (t["id"], t["title"]), "Verified: %s" % t["verify"]]
                 n_reg = len([d for d in st["tasks"] if d["status"] == "done" and d.get("verify")])
-                body.append("Regression: %d earlier task checks, %d goldens%s" % (
-                    n_reg, len(st["goldens"]), ", regression suite" if cfg.get("regress_cmd") else ""))
+                body.append("Regression: %d earlier task checks%s, %d goldens%s" % (
+                    n_reg, " (%s later)" % ", ".join(t["left_out"]) if t.get("left_out") else "", len(st["goldens"]),
+                    ", regression suite" if cfg.get("regress_cmd") else ""))
                 revs = [r for r in st["review"] if r.get("task") == t["id"]]
                 if revs:
                     body.append("Needs review: " + "; ".join("%s: %s" % (r["kind"], trunc(r["msg"], 120)) for r in revs))
@@ -5614,10 +6000,15 @@ def cmd_done(args):
                 st["protected_regions"][p] = {"sha": sha256_text(region), "task": t["id"]}
                 store_protected_text(repo, region)
                 protected_now.append(p + " (tests)")
-        t.update({"status": "done", "done_at": now_iso(), "commit": commit, "done_tree": cur_tree})
+        t.update({"status": "done", "done_at": now_iso(), "commit": commit, "done_tree": cur_tree, "deferred": 0,
+                  "files": [p for p in paths if not is_doc(p, cfg)][:2000]})
+        for x in t.get("left_out") or []:
+            d = find_task(st, x)
+            if d:
+                d["deferred"] = int(d.get("deferred") or 0) + 1
         keep_ran(st.setdefault("ran", {}), t.pop("ran", None) or {})
         t["preexisting_untracked"] = []  # only needed while the task is active, and long in some repositories
-        final = (all(x["status"] == "done" for x in st["tasks"]) and t.get("verified_full")
+        final = (all(x["status"] == "done" for x in st["tasks"]) and t.get("verified_full") and not t.get("left_out")
                  and t.get("verified_sig") == gate_sig(st, cfg) and not left)
         if final:
             # The last task's full verify ran every task's check, the goldens and the suite on these files: it is

@@ -2798,6 +2798,180 @@ class TestHiddenExitCodes(unittest.TestCase):
         self.assertEqual(sci.failure_count(["===== 5 passed, 1 xfailed in 0.02s ====="]) or 0, 0)
 
 
+class TestSameCommand(unittest.TestCase):
+    """Agents write the same check in many ways. sci must see that two of them run the same thing, and only then."""
+
+    def setUp(self):
+        self.addCleanup(sci._ROOT.__setitem__, slice(None), list(sci._ROOT))
+        self.sb = Sandbox(self)
+        sci._ROOT[:] = [Path(os.path.realpath(self.sb.tmp))]
+        self.root = str(sci._ROOT[0]).replace("\\", "/")
+
+    def test_one_spelling_for_folders_and_tool_paths(self):
+        want = "cd rust && cargo test -p geo -- --nocapture"
+        for cmd in (want, "cd rust && PATH=/x/bin:$PATH cargo test -p geo -- --nocapture 2>&1",
+                    "cd %s/rust && CARGO_TARGET_DIR=%s/.sci/t cargo test -p geo -- --nocapture" % (self.root, self.root),
+                    "cd ./rust/ && export PATH='/a b' RUST_BACKTRACE=1 && cargo test -p geo -- --nocapture"):
+            self.assertEqual(sci.canon(cmd), want, cmd)
+        self.assertEqual(sci.canon("python3 %s/tools/a.py --in=%s/d.csv" % (self.root, self.root)), "python3 tools/a.py --in=d.csv")
+        self.assertEqual(sci.canon("cargo test -q"), "cargo test -q")
+        self.assertEqual(sci.canon("RUSTFLAGS='-C a' cargo test"), "RUSTFLAGS='-C a' cargo test")  # another build
+        for cmd in ("cd a && b && c", "cat a | wc -l", "echo $HOME", "cd /tmp && ls", "X=1"):
+            self.assertIsNone(sci.simple_cmd(cmd), cmd)
+            self.assertEqual(sci.canon(cmd), cmd)
+
+    def test_reuse_only_when_nothing_outside_the_repository_is_read(self):
+        for cmd in ("cd %s/rust && PATH=/home/me/.cargo/bin:$PATH cargo test" % self.root, "cd sub && pytest ../tests",
+                    "../venv/bin/python -m pytest tests", "cd %s && cargo test && bash x.sh" % self.root,
+                    "PYTHONPATH=src pytest", "python3 %s/tools/a.py" % self.root):
+            self.assertTrue(sci.cacheable(cmd), cmd)
+        for cmd, word in (("cd sub && cat ../../x", "../../x"), ("DATA=/data/run.h5 pytest", "DATA=/data/run.h5"),
+                          ("cd /tmp && ls", "/tmp"), ("pytest --basetemp=/tmp/x", "--basetemp=/tmp/x"), ("echo ~/x", "~/x")):
+            self.assertEqual(sci.reuse_blocker(cmd), word, cmd)
+
+    def test_what_a_cargo_suite_covers(self):
+        w = self.sb.write
+        w("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+        w("crates/geo/Cargo.toml", "[package]\nname = \"geo\"\n")
+        w("crates/io/Cargo.toml", "[package]\nname = \"io\"\n\n[lib]\ntest = false\n")
+        w("crates/simd/Cargo.toml", "[package]\nname = \"simd\"\n\n[features]\nfast = []\n")
+        w("one/Cargo.toml", "[package]\nname = \"one\"\n")
+        files = dict.fromkeys(["Cargo.toml", "crates/geo/Cargo.toml", "crates/io/Cargo.toml", "crates/simd/Cargo.toml",
+                               "one/Cargo.toml"], ("100644", "0", 0))
+
+        def cov(by, cmd, known=()):
+            hit = sci.covers(by, cmd, files, known)
+            return hit and hit[1]
+        ws = "cargo test --workspace --no-fail-fast"
+        self.assertEqual(cov(ws, "cargo test -p geo area -- --nocapture"), ["area"])
+        self.assertEqual(cov("cargo test", "cargo test -q -p geo --lib"), ["geo"])       # a virtual workspace: every crate
+        self.assertEqual(cov(ws, "cargo test -p geo --test it"), ["it"])
+        self.assertEqual(cov("cargo test -p geo -p io", "cargo test -p geo"), ["geo"])
+        self.assertEqual(cov("cd one && cargo test", "cd one && cargo test -p one parser"), ["parser"])
+        self.assertIsNone(cov(ws, "cargo test -p io --lib"))       # `test = false`: runs only when it is named
+        self.assertIsNone(cov(ws, "cargo test -p simd"))           # its features may differ next to other crates
+        self.assertIsNone(cov(ws, "cargo test -p unknown"))
+        self.assertIsNone(cov("cargo test -p geo", "cargo test -p io"))
+        self.assertIsNone(cov("cargo test -p geo --lib", "cargo test -p geo"))
+        self.assertIsNone(cov(ws, "cargo test -p geo --release"))
+        self.assertIsNone(cov(ws, "cargo test -p geo -- --ignored"))
+        self.assertIsNone(cov(ws + " parser", "cargo test -p geo"))
+        self.assertIsNone(cov("cd one && cargo test", "cargo test -p one"))
+        self.assertIsNone(cov("cargo test --workspace", "cargo test -p geo", ["area"]))  # stops at a known failure
+
+    def test_what_node_and_npm_suites_cover(self):
+        files = dict.fromkeys(["package.json", "test/a.test.js", "src/b.test.ts"], ("100644", "0", 0))
+
+        def cov(by, cmd, script=""):
+            self.sb.write("package.json", json.dumps({"scripts": {"test": script}}))
+            hit = sci.covers(by, cmd, files)
+            return hit and hit[1]
+        self.assertEqual(cov("node --test test/*.test.js", "node --test ./test/a.test.js"), ["test/a.test.js"])
+        self.assertEqual(cov("node --test", "node --test test/a.test.js"), ["test/a.test.js"])
+        self.assertEqual(cov("npm test", "node --test test/a.test.js", "node --test"), ["test/a.test.js"])
+        self.assertEqual(cov("npm test", "npx vitest run src/b.test.ts", "vitest"), ["src/b.test.ts"])
+        self.assertEqual(cov("npm test", "npm test -- src/b.test.ts", "vitest run"), ["src/b.test.ts"])
+        self.assertEqual(cov("npm run test", "npx jest -t adds", "jest"), ["adds"])
+        self.assertIsNone(cov("node --test test/*.test.js", "node --test src/b.test.ts"))
+        self.assertIsNone(cov("node --test", "node --test tools/check.js"))  # not a name node looks for
+        self.assertIsNone(cov("npm test", "npx vitest run src/b.test.ts", "tsc && vitest run"))
+        self.assertIsNone(cov("npm test", "npx vitest run src/b.test.ts", "NODE_ENV=x vitest run"))
+
+    def test_suites_in_a_subfolder_rerun_their_failing_tests(self):
+        files = {"py/tests/test_a.py": ("100644", "0", 0)}
+        self.assertEqual(sci.narrow_suite("cd py && PYTHONPATH=src pytest -q", ["tests/test_a.py::test_x"], files),
+                         "cd py && PYTHONPATH=src pytest -q tests/test_a.py::test_x")
+        self.assertTrue(sci.stops_early("cd rust && cargo test"))
+        self.assertEqual(sci.no_stop_variant("cd rust && PATH=/x:$PATH cargo test -q"),
+                         "cd rust && PATH=/x:$PATH cargo test -q --no-fail-fast")
+
+
+class TestVerifyCost(unittest.TestCase):
+    """A verify must not repeat work, nor spend its time on what cannot count."""
+
+    def finished(self, sb, name, verify, est=None):
+        """A done task with check `verify`, without running the whole loop for it."""
+        st = sb.state()
+        tid = "T%d" % st["next_task"]
+        st["next_task"] += 1
+        st["tasks"].append(sci.upgrade_task({"id": tid, "title": name, "verify": verify, "scope": [name], "deps": [],
+                                              "invariants": [], "status": "done", "files": [name], "created": sci.now_iso()}))
+        st["tasks"][-1]["spec_hash"] = sci.spec_hash(st["tasks"][-1])
+        if est is not None:
+            st["durations"]["cmd:" + verify] = est
+        text = json.dumps(st)
+        sb.write(".sci/state.json", text)
+        sb.write(".git/sci-backup/state.json", text)
+        return tid
+
+    def test_the_same_check_written_differently_runs_once_and_is_reused(self):
+        sb = Sandbox(self)
+        sb.init(test_cmd="true")
+        root = os.path.realpath(sb.tmp).replace("\\", "/")
+        sb.write("t.sh", "echo ran >> .sci/scratch/count\n")
+        sb.git("add", "t.sh")
+        sb.git("commit", "-q", "-m", "t")
+        for cmd in ("bash t.sh", "cd %s && PATH=/opt/x:$PATH bash t.sh" % root, "RUST_BACKTRACE=1 bash t.sh"):
+            self.finished(sb, "pkg/x%d.py" % len(cmd), cmd)
+        sb.ok("task", "add", "core", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef two():\n    return 2\n")
+        out = sb.ok("verify")
+        self.assertIn("note: T3's check runs the tests of T1, T2 too", out.replace("T2, T1", "T1, T2"))
+        self.assertEqual(sb.read(".sci/scratch/count").count("ran"), 1)
+        self.assertIn("PASS regression T3: reused", sb.ok("verify"))
+        sb.ok("task", "amend", "T3", "--verify", "bash %s/t.sh" % root, "--reason", "absolute path")
+        self.assertIn("reused", sb.ok("verify"))
+        self.assertEqual(sb.read(".sci/scratch/count").count("ran"), 1)
+        self.assertEqual([r for r in sb.state()["review"] if r["kind"] == "spec-change"], [])
+
+    def test_cheap_checks_first_and_an_edit_stops_the_verify_at_once(self):
+        sb = Sandbox(self)
+        sb.init(test_cmd="true")
+        self.finished(sb, "a.py", "echo slow > .sci/scratch/slow", est=50.0)
+        self.finished(sb, "b.py", "sleep 5.2; echo '# edited' >> pkg/core.py", est=6.0)
+        self.finished(sb, "c.py", "echo cheap", est=0.1)
+        sb.ok("task", "add", "core", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertLess(out.index("regression T3"), out.index("regression T2"))
+        self.assertIn("FILES EDITED WHILE VERIFY RAN: pkg/core.py", out)
+        self.assertNotIn("regression T1", out)
+        self.assertFalse((sb.root / ".sci/scratch/slow").exists())
+
+    def test_very_slow_checks_wait_a_few_tasks_and_run_in_the_end(self):
+        sb = Sandbox(self)
+        sb.init(test_cmd="true")
+        slow = self.finished(sb, "other/sim.py", "echo sim", est=5000.0)
+        near = self.finished(sb, "pkg/core.py", "echo near", est=4000.0)
+        for k in range(1, 6):
+            sb.ok("task", "add", "step %d" % k, "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        for k in range(1, 6):
+            sb.ok("task", "start")
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef f%d():\n    return %d\n" % (k, k))
+            sb.ok("check")
+            sb.sci("lock", "--none", "covered by the existing tests")
+            st = sb.state()
+            st["durations"].update({"cmd:echo sim": 5000.0, "cmd:echo near": 4000.0})
+            text = json.dumps(st)
+            sb.write(".sci/state.json", text)
+            sb.write(".git/sci-backup/state.json", text)
+            out = sb.ok("verify")
+            self.assertIn("regression " + near, out)  # it changed the same file
+            if k == 4:
+                self.assertIn("PASS regression " + slow, out)  # three tasks went without it
+            else:
+                self.assertIn("LATER: regression %s (about 83 min) waits" % slow, out)
+            out = sb.ok("done", "-m", "feat: step %d" % k)
+        self.assertIn("(%s later)" % slow, sb.git("log", "-1", "--format=%B"))
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify`", out)
+        out = sb.ok("verify")
+        self.assertIn("PASS regression " + slow, out)
+        self.assertNotIn("LATER", out)
+        self.assertIn("the final verify passed", out)
+
+
 class TestLockHoles(unittest.TestCase):
     def test_locking_again_does_not_hide_a_changed_test(self):
         sb = Sandbox(self)
