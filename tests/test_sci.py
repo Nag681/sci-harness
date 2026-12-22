@@ -2531,6 +2531,9 @@ class TestUndo(unittest.TestCase):
         sb.ok("hyp", "add", "dt is halved twice")
         sb.ok("run", "echo dt")
         sb.ok("hyp", "refute", "H1", "dt is 0.025 as expected")
+        sb.ok("hyp", "add", "the second stage is missing")
+        self.assertIn("NEXT: Fix the confirmed cause (H2: the second stage is missing), then `.sci/sci check`.",
+                      sb.ok("hyp", "confirm", "H2", "k2 is never computed"))
         out = sb.ok("restore", "--to", "start")
         self.assertIn("What is known from the attempts so far (do not repeat them):", out)
         self.assertIn("H1 was tested and is false: dt is halved twice (dt is 0.025 as expected)", out)
@@ -2701,6 +2704,44 @@ class TestForgiving(unittest.TestCase):
         self.assertIn(hint, sb.ok("done", "--add", "package.json", "--add", "tsconfig.json"))
         sb.write("tests/b.test.ts", "it('b', () => {});\n")
         self.assertNotIn("regress_cmd", sb.ok("done"))
+
+
+class TestUnfinished(unittest.TestCase):
+    def test_lines_that_say_something_is_missing(self):
+        for ln in ['return Err("export to SVG is not implemented yet".into());', "todo!()", "// placeholder",
+                   '    raise NotImplementedError("SVG export")', "x = 1  # TODO: units", "/* FIXME */",
+                   "# In a real implementation this would call the solver", "// only 2D for now", "unimplemented!(\"mesh\")"]:
+            self.assertTrue(sci.GAP_RE.search(ln), ln)
+        for ln in ["    raise NotImplementedError", 'raise NotImplementedError("Subclasses must implement step()")',
+                   "todo = load_todos()", "placeholder = tk.Entry()", "def stub_name(x):", "wait for now() to pass",
+                   "implemented = True", "todos!(x)"]:
+            self.assertFalse(sci.GAP_RE.search(ln), ln)
+
+    def test_gaps_are_named_when_made_and_at_the_end_until_they_are_closed(self):
+        sb = Sandbox(self)
+        sb.write("pkg/old.py", "# TODO: an old one\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-qm", "old")
+        sb.init()
+        sb.ok("task", "add", "export", "--verify", "true", "--scope", "pkg", "--scope", "vendor")
+        sb.ok("task", "start")
+        sb.write("pkg/export.py", 'def export(kind):\n    if kind != "png":\n        raise ValueError("SVG is not implemented yet")\n')
+        sb.write("pkg/old.py", "X = 1\n# TODO: an old one\n")
+        sb.write("vendor/lib.py", "# TODO: not ours\n")
+        sb.write("tests/test_export.py", "# TODO: more cases\n")
+        out = sb.ok("done", "--no-lock", "example")
+        self.assertIn('is missing. If the human asked for it, add a task for it now (`.sci/sci task add`), before it is '
+                      'forgotten:\n  pkg/export.py: raise ValueError("SVG is not implemented yet")\n', out)
+        self.assertNotIn("TODO", out)
+        self.assertRegex(out, r"NEXT: All tasks done .* but 1 line\(s\) in the code say that something is missing")
+        self.assertIn('NOT FINISHED, in the code\'s own words:\n- pkg/export.py (T1): raise ValueError("SVG', sb.ok("report"))
+        sb.ok("task", "add", "svg", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "start")
+        sb.write("pkg/export.py", "def export(kind):\n    return kind\n")
+        out = sb.ok("done", "--no-lock", "example")
+        self.assertNotIn("missing", out)
+        self.assertIn("Is everything done that the human asked for", out)
+        self.assertNotIn("NOT FINISHED", sb.ok("report"))
 
 
 class TestFreshStart(unittest.TestCase):

@@ -3354,6 +3354,9 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             if p:
                 return ("Fix the code (not the tests), then `.sci/sci check`; it also reruns what failed the last "
                         "verify (%s). Strike %d/3." % (p["label"], t.get("strikes", 0)))
+            cause = hyps_for(st, t["id"], "confirmed")[-1:]
+            if cause and not t.get("strikes"):
+                return "Fix the confirmed cause (%s: %s), then `.sci/sci check`." % (cause[0]["id"], trunc(cause[0]["text"], 160))
             return "Fix the code (not the tests), then `.sci/sci check`. Strike %d/3." % t.get("strikes", 0)
         if p and p.get("passed_tree") != lc.get("tree"):
             return "Run `.sci/sci check`: it also reruns what failed the last verify (%s)." % p["label"]
@@ -3366,6 +3369,11 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         if (lv.get("ok") and not lv.get("quick") and not lv.get("task")
                 and (lv.get("t") or "") >= max(x.get("done_at") or "" for x in tasks)
                 and (live_tree is None or lv.get("tree") in (None, live_tree) or live_ok)):
+            if st.get("gaps"):
+                return ("All tasks done and the final verify passed, but %d line(s) in the code say that something is missing, "
+                        "for example %s: `%s`. Did the human ask for it (`.sci/sci request`)? Then it is not done yet: "
+                        "`.sci/sci task add`. Otherwise `.sci/sci report`: it lists them for the human."
+                        % (len(st["gaps"]), st["gaps"][0]["p"], trunc(st["gaps"][0]["text"], 110)))
             return ("All tasks done and the final verify passed. Is everything done that the human asked for "
                     "(`.sci/sci request`)? If not: `.sci/sci task add`. If so: `.sci/sci report`, and give the human the "
                     "report with every NEEDS YOUR REVIEW item.")
@@ -4630,6 +4638,7 @@ def cmd_resume(args):
             live_tree = snapshot(repo, cfg)[0]
         if held and not args.brief:
             st["session"] = int(st.get("session") or 0) + 1
+            st["gaps"] = open_gaps(repo, st)
             store.log("RESUME", task=st.get("active"), msg="session %d" % st["session"])
             store.save(live_tree)
     job_lines, live = job_state_lines(repo)
@@ -6211,6 +6220,32 @@ SECRET_RE = re.compile(
 NOT_SECRET_RE = re.compile(r"(?i)example|dummy|fake|placeholder|redacted|x{4}|0{6}|1234567|abcdefg")
 
 
+# A line that says itself that something is missing. Agents write such lines, move on, and the human finds the gap. A
+# bare `raise NotImplementedError` does not count: it is how abstract methods look.
+GAP_RE = re.compile(
+    r"\btodo!\(|\bunimplemented!\(|"
+    r"\bNotImplementedError\(\s*[rf]*[\"'](?!.*(?i:subclass|overrid|abstract|must implement|derived))|"
+    r"(?i:\b(?:not|never|isn't|aren't) (?:yet )?(?:been )?(?:implemented|ported)\b|\bnot (?:yet supported|supported yet)\b)|"
+    r"(?://|#|/\*|<!--|\*)\s*(?:TODO|FIXME)\b|(?://|#|/\*)\s*(?i:placeholder|stub|dummy)\b|"
+    r"(?://|#|\*).*(?i:\bfor now\b|\bin (?:a|the) (?:real|full|production) (?:implementation|version|system|app)\b|"
+    r"\bsimplified (?:version|implementation)\b)")
+VENDORED_RE = re.compile(r"(?:^|/)(?:\.?vendor(?:ed)?|third[_-]?party|node_modules)/")
+
+
+def open_gaps(repo, st):
+    """The recorded lines that say something is missing and are still in the code."""
+    texts = {}
+    for g in st.get("gaps") or []:
+        if g["p"] not in texts:
+            texts[g["p"]] = set(ln.strip() for ln in (read_text(repo.root / g["p"]) or "").splitlines())
+    return [g for g in st.get("gaps") or [] if g["text"] in texts[g["p"]]]
+
+
+def gap_lines(gaps, n=6):
+    return ["  %s: %s" % (g["p"], trunc(g["text"], 140)) for g in gaps[:n]] + (
+        ["  ... %d more (`.sci/sci report`)" % (len(gaps) - n)] if len(gaps) > n else [])
+
+
 def secrets_in(text):
     """The key-like strings in `text`: by the formats of providers, so an ordinary identifier is none."""
     return [m.group(0) for m in SECRET_RE.finditer(text or "") if not NOT_SECRET_RE.search(m.group(0))]
@@ -6279,10 +6314,12 @@ def cmd_done(args):
             notes.append("Only documentation, comments or layout changed since verify (%s); the verification "
                          "still holds."
                          % ", ".join(doc_only[:5]))
-        dbg, prints, keys = [], [], []
+        dbg, prints, keys, gaps = [], [], [], []
         for s, p in changes:
             if s == "D":
                 continue
+            own = not is_test(p, cfg) and not is_doc(p, cfg) and not VENDORED_RE.search(p)
+            before = None
             for h in parse_hunks(tree_diff_text(repo, t["start_tree"], cur_tree, p)):
                 for ln in h["add"]:
                     if DEBUG_RE.search(ln):
@@ -6290,6 +6327,11 @@ def cmd_done(args):
                     elif PRINT_RE.search(ln) and not is_test(p, cfg):
                         prints.append(p)
                     keys += ["%s (%s...)" % (p, k[:7]) for k in secrets_in(ln)]
+                    if own and GAP_RE.search(ln):
+                        if before is None:
+                            before = set(x.strip() for x in (blob_text(repo, t["start_tree"], p) or "").splitlines())
+                        if ln.strip() not in before:  # not just moved
+                            gaps.append({"p": p, "text": ln.strip()[:400], "task": t["id"]})
         if dbg:
             refuse("Debugger statements left in the change: " + "; ".join(dbg[:5]), "Remove them, then .sci/sci done.")
         if keys and not args.allow_secret:
@@ -6420,6 +6462,7 @@ def cmd_done(args):
             st["last_verify"] = {"t": now_iso(), "ok": True, "task": None, "quick": False, "tree": cur_tree,
                                  "fp": code_fp(store, cur_tree), "by_done": t["id"]}
         notes += suite_hint(store, paths)
+        st["gaps"] = open_gaps(repo, st) + gaps
         for p, why in sorted(_KEPT_OUT.items()):
             said = "%s %s. sci keeps it out of its snapshots and commits" % (p, why)
             if all(x["msg"] != said for x in st["review"] + (st.get("review_seen") or [])):
@@ -6446,6 +6489,10 @@ def cmd_done(args):
         print("  note: " + n)
     if big:
         print("  note: large untracked files remain: " + ", ".join(p for p, _ in big[:5]))
+    if gaps:
+        print("UNFINISHED? The new code says itself that something is missing. If the human asked for it, add a task for it "
+              "now (`.sci/sci task add`), before it is forgotten:")
+        out(gap_lines(gaps))
     out(begun)
     if not left:
         out(request_lines(repo, store.st))
@@ -6585,8 +6632,9 @@ def cmd_restore(args):
               "and leave the tests as they are now." % (", ".join(whole), repo.rel(patch) if patch else "the patch"))
     if patch:
         print("Your previous version is saved: %s (re-apply: git apply %s)" % (repo.rel(patch), repo.rel(patch)))
-    if fresh:
+    if to == "start" and not paths:
         out(tried_lines(st, t))
+    if fresh:
         print("Strikes reset: this is a fresh start. Write down the new approach before coding: "
               ".sci/sci note \"<approach and why the last one failed>\" --kind decision")
     print("Next: run `.sci/sci check` to confirm the state, then try a different approach.")
@@ -7296,6 +7344,10 @@ def cmd_report(args):
     dec = [n for n in st["notes"] if n["kind"] == "decision" and not n.get("dropped")]
     if dec:
         L += ["", "Decisions:"] + ["- " + n["text"] for n in dec]
+    gaps = open_gaps(repo, st)
+    if gaps:
+        L += ["", "NOT FINISHED, in the code's own words:"] + ["- %s (%s): %s" % (g["p"], g["task"], trunc(g["text"], 200))
+                                                              for g in gaps]
     if st["review"]:
         L += ["", "NEEDS YOUR REVIEW:"] + ["- [%s] %s: %s" % (r["kind"], r.get("task") or "-", r["msg"]) for r in st["review"]]
     seen = st.get("review_seen") or []
