@@ -3623,6 +3623,24 @@ def compare_numbers(ref, new, rtol, atol):
     return not bad, msg, bad
 
 
+def undo_golden_edit(store, name):
+    """The numbers of a golden change only through `golden update`: an edit of its file is undone. Lines to print."""
+    p, sha = golden_path(store.repo, name), (store.st["goldens"].get(name) or {}).get("sha")
+    if not sha or file_sha(p) == sha or not protected_copy_path(store.repo, sha).exists():
+        return []
+    shutil.copyfile(str(protected_copy_path(store.repo, sha)), str(p))
+    return ["WARNING: .sci/golden/%s.json was edited outside sci, so sci put the recorded numbers back. To change them: "
+            ".sci/sci golden update %s --reason \"...\"" % (name, name)]
+
+
+def save_golden(repo, name, rec):
+    """Write a golden's file and a copy to compare it with; returns its digest for the state."""
+    atomic_write(golden_path(repo, name), json.dumps(rec, indent=1))
+    sha = file_sha(golden_path(repo, name))
+    store_protected_copy(repo, golden_path(repo, name), sha)
+    return sha
+
+
 def golden_path(repo, name):
     return repo.dir / "golden" / (name + ".json")
 
@@ -3631,6 +3649,7 @@ def golden_check_one(store, name, label_prefix="golden"):
     """Run golden `name` and compare its numbers. Returns (ok, lines, record for goldens[name]["last"], seconds);
     the caller stores the record (it runs without the state lock)."""
     repo, cfg = store.repo, store.cfg
+    note = undo_golden_edit(store, name)
     try:
         with open(str(golden_path(repo, name)), encoding="utf-8") as f:
             ref = json.load(f)
@@ -3639,16 +3658,16 @@ def golden_check_one(store, name, label_prefix="golden"):
             label_prefix, name, name)], {"ok": False, "t": now_iso()}, 0.0
     r = run_cmd(store, ref["cmd"], "golden-" + name, None, int(ref.get("timeout") or cfg["verify_timeout"]))
     if not r.ok:
-        return (False, report_run(repo, cfg, r, "%s %s (command failed)" % (label_prefix, name)),
+        return (False, note + report_run(repo, cfg, r, "%s %s (command failed)" % (label_prefix, name)),
                 {"ok": False, "t": now_iso()}, r.secs)
     vals = parse_numbers(r.lines[1:], ref.get("filter"))
     refv = [float(v) for v in ref["values"]]
     ok, msg, bad = compare_numbers(refv, vals, float(ref["rtol"]), float(ref["atol"]))
     last = {"ok": ok, "t": now_iso(), "msg": msg}
     if ok:
-        return True, ["PASS %s %s: %d numbers within rtol=%g atol=%g" % (label_prefix, name, len(refv),
+        return True, note + ["PASS %s %s: %d numbers within rtol=%g atol=%g" % (label_prefix, name, len(refv),
                                                                         float(ref["rtol"]), float(ref["atol"]))], last, r.secs
-    out = ["FAIL %s %s: %s | log %s" % (label_prefix, name, msg, repo.rel(r.log))]
+    out = note + ["FAIL %s %s: %s | log %s" % (label_prefix, name, msg, repo.rel(r.log))]
     for i in bad[:8]:
         out.append("  value #%d: reference %r, now %r" % (i, refv[i], vals[i]))
     out.append("  If this change of numbers is intended (better scheme, bug fix), justify it: "
@@ -5987,6 +6006,8 @@ def cmd_verify(args):
                 say(slines)
                 known = set((st.get("baseline") or {}).get("failures") or [])
                 s["new"] = [f for f in r.failing if f not in known]
+                if s_ok and known:
+                    s["known_left"] = [sorted(known & set(r.failing)), 0 if r.ok else failure_count(r.lines)]
             elif r.ok:
                 s_ok = True
                 say(report_run(repo, cfg, r, s["label"], quiet_pass=True)[:1])
@@ -6057,6 +6078,9 @@ def cmd_verify(args):
                 t.update({"verified_tree": cur_tree, "verified_fp": fp, "verified_full": not args.quick,
                           "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg),
                           "left_out": [x for s in late for x in [s["tid"]] + [c[0] for c in s["covers"]]]})
+                left = [s["known_left"] for s, _, _ in results if s.get("known_left")]
+                if left:
+                    t["known_left"] = left[0]
                 if not args.quick:
                     t["pending"] = None
                 lc = t.get("last_check")
@@ -6247,6 +6271,13 @@ def cmd_done(args):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(pp), str(dst))
                 notes.append("Not committed (commit disabled). Patch: %s" % repo.rel(dst))
+        left_failing, b = t.pop("known_left", None), st.get("baseline") or {}
+        pass_now = sorted(set(b.get("failures") or []) - set(left_failing[0])) if left_failing else []
+        if pass_now:
+            b["failures"], b["failed_n"] = left_failing
+            atomic_write(repo.dir / "baseline.txt", "\n".join(b["failures"]) + ("\n" if b["failures"] else ""))
+            notes.append("These failed before the work began and pass now, so from here on a failure counts: "
+                         + ", ".join(pass_now[:6]) + (" ..." if len(pass_now) > 6 else ""))
         # Tests unlocked in this task are guarded again from their final version on; the review item says why.
         was = set(t.get("was_locked") or [])
         for p in t.get("unlocked") or []:
@@ -6775,8 +6806,8 @@ def cmd_golden(args):
             rec = {"name": name, "cmd": cmd, "rtol": rtol, "atol": atol, "filter": filt,
                    "values": [repr(v) for v in vals], "n": len(vals), "recorded_at": now_iso(), "head": head_sha(repo),
                    "dirty_tree": dirty, "timeout": args.timeout}
-            atomic_write(golden_path(repo, name), json.dumps(rec, indent=1))
             st["goldens"][name] = {"rtol": rtol, "atol": atol, "n": len(vals), "cmd": cmd,
+                                   "sha": save_golden(repo, name, rec),
                                    "last": {"ok": True, "t": now_iso()}}
             if a == "update":
                 add_review(st, st.get("active"), "golden-update", "%s re-recorded: %s" % (name, args.reason))
@@ -6784,6 +6815,10 @@ def cmd_golden(args):
             store.save()
         print("Golden %s %s: %d numbers, rtol=%g atol=%g (reproducible across 2 runs)." % (
             name, "recorded" if a == "add" else "re-recorded", len(vals), rtol, atol))
+        odd = sum(1 for v in vals if v != v or v in (float("inf"), float("-inf")))
+        if odd:
+            print("WARNING: %d of the %d numbers are nan or inf. A golden that records a broken run accepts a broken run: "
+                  "check the command before you rely on it." % (odd, len(vals)))
         zeros = sum(1 for v in vals if v == 0.0)
         if zeros and atol == 0.0:
             print("  note: %d of the numbers are exactly 0, and with atol=0 any round-off there (1e-17) fails. If "
@@ -6804,13 +6839,13 @@ def cmd_golden(args):
                 refuse("No golden %s." % name)
             if not args.reason or len(args.reason) < 10:
                 refuse("Changing a tolerance needs --reason (shown to the human).")
+            out(undo_golden_edit(store, name))
             rec = json.loads(read_text(golden_path(repo, name)) or "{}")
             o_r, o_a = float(rec["rtol"]), float(rec["atol"])
             n_r = args.rtol if args.rtol is not None else o_r
             n_a = args.atol if args.atol is not None else o_a
             rec["rtol"], rec["atol"] = n_r, n_a
-            atomic_write(golden_path(repo, name), json.dumps(rec, indent=1))
-            st["goldens"][name].update({"rtol": n_r, "atol": n_a})
+            st["goldens"][name].update({"rtol": n_r, "atol": n_a, "sha": save_golden(repo, name, rec)})
             looser = n_r > o_r or n_a > o_a
             if looser:
                 add_review(st, st.get("active"), "tolerance-loosened",
@@ -7001,11 +7036,18 @@ def cmd_baseline(args):
     with state_lock(repo):
         st, cfg = store.load()
         note_result(st, "baseline:" + cmd, None, r.ok, r.secs)
+        before, was = (st.get("baseline") or {}).get("failures"), cfg.get("regress_cmd")
+        excused = [f for f in r.failing if f not in before] if before is not None and st["tasks"] else []
+        if excused:
+            add_review(st, st.get("active"), "baseline", "recorded again after work had begun, with %d more known failure(s): "
+                       "%s" % (len(excused), ", ".join(excused[:8])))
         st["baseline"] = {"t": now_iso(), "cmd": cmd, "rc": r.rc, "failures": r.failing, "head": head_sha(repo),
                           "failed_n": failure_count(r.lines), "summary": bool(r.summary)}
         enrolled = args.cmd or not cfg.get("regress_cmd") or switched
         if enrolled:
             store.cfg["regress_cmd"] = cmd  # the suite the baseline describes is the one verify reruns
+            if not switched:
+                review_suite_change(st, "regress_cmd", was, cmd)
         atomic_write(repo.dir / "baseline.txt", "\n".join(r.failing) + ("\n" if r.failing else ""))
         store.log("BASELINE", msg=cmd, rc=r.rc, failures=len(r.failing))
         store.save()
@@ -7031,9 +7073,18 @@ def cmd_baseline(args):
     return 0
 
 
+def review_suite_change(st, key, old, new):
+    """The suite decides which tests every task must pass, so the human sees each change of it once work has begun."""
+    if old and st["tasks"] and canon(old) != canon(new or ""):
+        add_review(st, st.get("active"), "suite", "%s changed from `%s` to `%s`" % (key, trunc(old, 80), trunc(new or "", 80)))
+        print("note: listed for human review, because the suite decides which tests every task must pass.")
+
+
 def review_ignored_tests(st, cfg, key, old):
     """Ignored files are not guarded, so ignoring a locked or protected test is listed for the human. So is a
     narrower test_globs: existing tests it no longer names are no longer checked for weakening."""
+    if key in ("regress_cmd", "test_cmd"):
+        review_suite_change(st, key, old, cfg.get(key))
     if key == "test_globs":
         gone = [g for g in old or [] if g not in (cfg.get("test_globs") or [])]
         if gone:
@@ -7115,6 +7166,7 @@ def cmd_review(args):
                    "Do not clear them. Leave them for the human to read in `.sci/sci report`.")
         with locked(store) as (st, _):
             n = len(st["review"])
+            st["review_seen"] = ((st.get("review_seen") or []) + [dict(x, cleared=now_iso()) for x in st["review"]])[-200:]
             st["review"] = []
             store.log("REVIEW_CLEAR", msg="%d items" % n)
             store.save()
@@ -7155,6 +7207,10 @@ def cmd_report(args):
         L += ["", "Decisions:"] + ["- " + n["text"] for n in dec]
     if st["review"]:
         L += ["", "NEEDS YOUR REVIEW:"] + ["- [%s] %s: %s" % (r["kind"], r.get("task") or "-", r["msg"]) for r in st["review"]]
+    seen = st.get("review_seen") or []
+    if seen:
+        L += ["", "Marked as reviewed earlier (last %s; not you? then read them):" % ago(seen[-1].get("cleared"))] + [
+            "- [%s] %s: %s" % (x["kind"], x.get("task") or "-", trunc(x["msg"], 160)) for x in seen[-30:]]
     stop = [t for t in st["tasks"] if t.get("stop_edits")]
     if stop:
         L += ["", "Code changed while STOP was on (STOP asks for tested hypotheses before more fixes):"] + [

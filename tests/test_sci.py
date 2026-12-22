@@ -2516,6 +2516,72 @@ class TestUndo(unittest.TestCase):
         self.assertRegex(out, r"ended with: .*test_order.*AssertionError: 1\.0\d+ not greater than 1\.9")
 
 
+class TestSettledByTheHuman(unittest.TestCase):
+    """What decides the acceptance of later tasks cannot change without the human seeing it."""
+
+    def test_a_changed_suite_is_listed(self):
+        sb = Sandbox(self)
+        sb.init()
+        suite = "%s discover -s tests -t . -v" % UT
+        sb.ok("config", "set", "regress_cmd", suite)
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg")
+        self.assertEqual(sb.state()["review"], [])
+        self.assertIn("listed for human review", sb.ok("config", "set", "regress_cmd", "true"))
+        self.assertIn("regress_cmd changed from `%s" % suite[:30], sb.state()["review"][-1]["msg"])
+        sb.ok("baseline")
+        self.assertEqual(len(sb.state()["review"]), 1)
+        sb.write("tests/test_core.py", TEST_CORE.replace("3.0, places", "4.0, places"))
+        sb.ok("baseline", "--cmd", suite)
+        self.assertEqual([x["kind"] for x in sb.state()["review"]], ["suite", "baseline", "suite"])
+        self.assertIn("1 more known failure(s): tests.test_core.TestScale.test_scale", sb.state()["review"][1]["msg"])
+
+    def test_an_old_failure_is_excused_only_until_it_passes(self):
+        sb = Sandbox(self)
+        for x in "ab":
+            sb.write("pkg/old_%s.py" % x, "VALUE = 2\n")
+            sb.write("tests/test_old_%s.py" % x, "import unittest\nfrom pkg.old_%s import VALUE\n\n\nclass TestOld(unittest.TestCase):\n"
+                     "    def test_%s(self):\n        self.assertEqual(VALUE, 1)\n" % (x, x))
+        sb.git("add", "-A")
+        sb.git("commit", "-qm", "two failing tests")
+        sb.init()
+        sb.ok("baseline", "--cmd", "%s discover -s tests -t . -v" % UT)
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "add", "two", "--verify", "true", "--scope", "pkg")
+        sb.ok("task", "start")
+        sb.write("pkg/old_a.py", "VALUE = 1\n")
+        out = sb.ok("done")
+        self.assertIn("pass now, so from here on a failure counts: tests.test_old_a.TestOld.test_a\n", out)
+        self.assertEqual(sb.state()["baseline"]["failures"], ["tests.test_old_b.TestOld.test_b"])
+        sb.write("pkg/old_a.py", "VALUE = 3\n")
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEW FAILURES (not in baseline): tests.test_old_a.TestOld.test_a\n", out)
+
+    def test_cleared_items_stay_in_the_report(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg")
+        sb.ok("config", "set", "test_cmd", "true")
+        sb.ok("review", "--clear", "--yes")
+        out = sb.ok("report")
+        self.assertNotIn("NEEDS YOUR REVIEW", out)
+        self.assertRegex(out, r"Marked as reviewed earlier \(last .*\):\n- \[suite\] -: test_cmd changed from")
+
+    def test_the_numbers_of_a_golden_change_only_through_sci(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ, "--rtol", "1e-12")
+        kept = sb.read(".sci/golden/euler.json")
+        sb.write("pkg/core.py", sb.read("pkg/core.py").replace("y + dt * (-rate * y)", "y + dt * (-rate * y) * 1.1"))
+        sb.write(".sci/golden/euler.json", kept.replace("0.3486784401", "0.3"))
+        rc, out = sb.sci("golden", "check")
+        self.assertEqual(rc, 1)
+        self.assertIn("sci put the recorded numbers back", out)
+        self.assertEqual(sb.read(".sci/golden/euler.json"), kept)
+        out = sb.ok("golden", "add", "bad", "--cmd", "echo energy nan 1.5")
+        self.assertIn("1 of the 2 numbers are nan or inf", out)
+
+
 class TestFreshStart(unittest.TestCase):
     def test_the_check_after_a_fresh_start_costs_no_strike_and_a_restart_clears_fresh_starts(self):
         sb = Sandbox(self)
