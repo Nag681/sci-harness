@@ -726,10 +726,16 @@ class TestLoop(unittest.TestCase):
         green = sb.read("pkg/core.py")
         sb.write("pkg/core.py", green.replace("0.5 * dt", "0.25 * dt"))
         sb.write("pkg/helper.py", "X = 1\n")
+        sb.write("demo.py", sb.read("demo.py") + "# the human's edit\n")
         out = sb.ok("restore")
         self.assertIn("green state", out)
         self.assertEqual(sb.read("pkg/core.py"), green)
+        self.assertIn("Left alone, because they are outside this task's scope: demo.py, pkg/helper.py. Yours too? "
+                      ".sci/sci restore --all", out)
+        self.assertIn("the human's edit", sb.read("demo.py"))
+        sb.ok("restore", "--all")
         self.assertFalse((sb.root / "pkg" / "helper.py").exists())
+        self.assertNotIn("the human's edit", sb.read("demo.py"))
         patches = list((sb.root / ".sci" / "attempts").glob("T1-attempt1.patch"))
         self.assertTrue(patches)
         self.assertIn("0.25 * dt", patches[0].read_text())
@@ -2451,6 +2457,63 @@ class TestOutputs(unittest.TestCase):
         out = sb.ok("config", "set", "test_globs", "[]")
         self.assertIn("no longer count as tests", out)
         self.assertTrue(any(r["kind"] == "test-globs" for r in sb.state()["review"]))
+
+
+class TestUndo(unittest.TestCase):
+    def begin(self, scope, verify="true"):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "change it", "--verify", verify, "--scope", scope)
+        return sb
+
+    def test_the_saved_version_applies_whatever_the_bytes(self):
+        sb = self.begin("data")
+        p = sb.write("data/latin.csv", "")
+        p.write_bytes(b"caf\xe9;1\r\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-qm", "data")
+        sb.ok("task", "start")
+        mine = b"caf\xe9;2\r\nna\xefve;3\n"
+        p.write_bytes(mine)
+        out = sb.ok("restore")
+        self.assertEqual(p.read_bytes(), b"caf\xe9;1\r\n")
+        sb.git("apply", re.search(r"git apply (\S+)\)", out).group(1))
+        self.assertEqual(p.read_bytes(), mine)
+
+    @unittest.skipIf(WINDOWS, "no such names on Windows")
+    def test_brackets_and_stars_in_names_are_no_patterns(self):
+        sb = self.begin("app")
+        names = ["app/[id]/page.tsx", "app/i/page.tsx", "app/*.tsx", "app/x.tsx"]
+        for n in names:
+            sb.write(n, "1\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-qm", "pages")
+        sb.ok("task", "start")
+        for n in names:
+            sb.write(n, "2\n")
+        sb.ok("restore", "--paths", "app/[id]/page.tsx", "app/*.tsx")
+        self.assertEqual([sb.read(n) for n in names], ["1\n", "2\n", "1\n", "2\n"])
+
+    def test_a_fresh_start_says_what_was_tried(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.ok("lock")
+        for i in range(3):
+            sb.write_rk2(good=False)
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n# attempt %d\n" % i)
+            sb.sci("check")
+        self.assertRegex(sb.ok("resume"), r"earlier attempts ended with: .*test_order.*AssertionError: 1\.0\d+ not greater")
+        sb.ok("hyp", "add", "dt is halved twice")
+        sb.ok("run", "echo dt")
+        sb.ok("hyp", "refute", "H1", "dt is 0.025 as expected")
+        out = sb.ok("restore", "--to", "start")
+        self.assertIn("What is known from the attempts so far (do not repeat them):", out)
+        self.assertIn("H1 was tested and is false: dt is halved twice (dt is 0.025 as expected)", out)
+        self.assertRegex(out, r"ended with: .*test_order.*AssertionError: 1\.0\d+ not greater than 1\.9")
 
 
 class TestFreshStart(unittest.TestCase):

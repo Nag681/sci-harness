@@ -451,7 +451,7 @@ def tree_numstat(repo, a, b):
 
 
 def tree_diff_text(repo, a, b, path):
-    return git(repo.root, ["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff",
+    return git(repo.root, ["--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff",
                            a, b, "--", path]).stdout
 
 
@@ -4607,6 +4607,8 @@ def cmd_resume(args):
         L.append("  last check: %s | strikes %d/3 | verify: %s" % (check_state(t), t.get("strikes", 0), lv))
         if t.get("last_check") and not t["last_check"].get("ok") and t["last_check"].get("failing"):
             L.append("  failing: " + ", ".join(t["last_check"]["failing"][:6]))
+        if t.get("failed_with"):
+            L.append("  earlier attempts ended with: " + " | ".join(trunc(x, 120) for x in t["failed_with"][-3:]))
         if st.get("now") and st["now"].get("task") == t["id"]:
             L.append("  doing (%s): %s" % (ago(st["now"]["t"]), st["now"]["text"]))
     ref = hyps_for(st, t["id"] if t else None, "refuted") if t else hyps_for(st, None, "refuted")[-5:]
@@ -4812,16 +4814,16 @@ def cmd_task_start(args):
 
 
 def save_attempt_patch(repo, t, a, b, label):
-    try:
-        diff = git(repo.root, ["diff", "--binary", "--no-color", "--no-ext-diff", a, b]).stdout
-    except Refuse:
-        return None
-    if not diff.strip():
-        return None
     d = repo.dir / "attempts"
     d.mkdir(parents=True, exist_ok=True)
     path = d / ("%s-%s.patch" % (t["id"], label))
-    atomic_write(path, diff)
+    try:  # git writes the file itself: as text it would lose bytes that are not UTF-8, and then not apply
+        git(repo.root, ["diff", "--binary", "--no-color", "--no-ext-diff", "--output=%s" % path, a, b])
+        if not path.stat().st_size:
+            path.unlink()
+            return None
+    except (Refuse, OSError):
+        return None
     pats = sorted(d.glob(t["id"] + "-*.patch"), key=lambda p: p.stat().st_mtime)
     for stale in pats[:-25]:
         with contextlib.suppress(OSError):
@@ -5280,6 +5282,15 @@ def run_build(store, cmd):
     return r, report_run(store.repo, store.cfg, r, "build", quiet_pass=True)
 
 
+def how_it_failed(run):
+    """One line about a failed run: the first failing test and the first error in the output."""
+    err = next((re.sub(r"^E\s+", "", ln.strip()) for ln in run.lines[1:]
+                if KEY_RE.search(ln) and not ln.lstrip().startswith("Traceback")), "")
+    first = run.failing[0] if run.failing else ""
+    return trunc(": ".join(x for x in (first, "" if err and first and err in first else err) if x)
+                 or "exit %s" % run.rc, 200)
+
+
 def record_attempt(store, t, ok, tree, run, guard_only=False):
     """Update strikes. Once the tests are locked, a failure is a strike when the code changed since the last attempt,
     unless only the guard failed (`guard_only`: the tests passed) or no test ran. Returns lines to print."""
@@ -5311,6 +5322,10 @@ def record_attempt(store, t, ok, tree, run, guard_only=False):
             store.log("STOP", task=t["id"], msg="%d failed attempts" % t["strikes"])
     if not ok:
         t["verified_tree"] = None  # an earlier verify PASS does not outlive a failing check
+        if run and not run.empty and is_locked(t) and changed:
+            why = how_it_failed(run)
+            if why not in (t.get("failed_with") or []):
+                t["failed_with"] = ((t.get("failed_with") or []) + [why])[-6:]
     t["last_check"] = {"ok": ok, "tree": tree, "t": now_iso(), "run": run.n if run else None,
                        "failing": (run.failing[:20] if run else []), "empty": bool(run and run.empty)}
     return msgs
@@ -6184,8 +6199,9 @@ def cmd_done(args):
         paths = sorted(set(p for _, p in changes))
         if paths and cfg.get("commit", True) and not args.no_commit:
             for chunk in chunked(new_untracked, 200):
-                git(repo.root, ["add", "--"] + chunk)
-            to_commit = set(git(repo.root, ["diff", "--name-only", "-z", "HEAD", "--"] + paths, check=False)
+                git(repo.root, ["--literal-pathspecs", "add", "--"] + chunk)
+            to_commit = set(git(repo.root, ["--literal-pathspecs", "diff", "--name-only", "-z", "HEAD", "--"] + paths,
+                                check=False)
                             .stdout.split("\0")) - {""} if head_sha(repo) else set(paths)
             to_commit |= set(new_untracked)
             to_commit = sorted(p for p in paths if p in to_commit)
@@ -6204,11 +6220,12 @@ def cmd_done(args):
                 revs = [r for r in st["review"] if r.get("task") == t["id"]]
                 if revs:
                     body.append("Needs review: " + "; ".join("%s: %s" % (r["kind"], trunc(r["msg"], 120)) for r in revs))
-                p = git(repo.root, ["commit", "-q", "-m", msg + "\n" + "\n".join(body), "--"] + to_commit,
+                p = git(repo.root, ["--literal-pathspecs", "commit", "-q", "-m", msg + "\n" + "\n".join(body), "--"] + to_commit,
                         check=False, timeout=900)
                 if p.returncode != 0:
                     for chunk in chunked(new_untracked, 200):  # leave the user's index as it was
-                        git(repo.root, ["rm", "-q", "--cached", "--ignore-unmatch", "--"] + chunk, check=False)
+                        git(repo.root, ["--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--"] + chunk,
+                            check=False)
                     if re.search(r"(?i)tell me who you are|empty ident name|unable to auto-detect email", p.stdout + p.stderr):
                         refuse("git does not know whose commits these are (no user.name or user.email here).",
                                "Ask the human which name and e-mail to use, then: git config user.name \"<name>\" && git "
@@ -6325,6 +6342,17 @@ def locked_targets(st, t):
     return m
 
 
+def tried_lines(st, t):
+    """What a fresh start must not repeat. Starting over helps an agent only when it knows how the last try failed."""
+    L = ["  %s was tested and is false: %s (%s)" % (h["id"], trunc(h["text"], 110), trunc(h.get("evidence", ""), 90))
+         for h in hyps_for(st, t["id"], "refuted")[-5:]]
+    L += ["  %s is confirmed: %s" % (h["id"], trunc(h["text"], 140)) for h in hyps_for(st, t["id"], "confirmed")[-3:]]
+    fails = t.get("failed_with") or []
+    if fails:
+        L.append("  The attempts so far ended with: " + " | ".join(trunc(x, 120) for x in fails[-4:]))
+    return ["What is known from the attempts so far (do not repeat them):"] + L if L else []
+
+
 def cmd_restore(args):
     store = load_store()
     repo = store.repo
@@ -6357,11 +6385,18 @@ def cmd_restore(args):
                         else:
                             whole.append(p)  # a test was added or removed: only the whole file can go back
         other = [p for p in paths if p not in locks and p not in region_fix] if paths is not None else None
-        changes = []
+        changes, foreign = [], []
         if other is None or other:
-            changes = [(s_, p) for s_, p in tree_changes(repo, target, cur_tree, other) if p not in locks]
+            changes = [(s_, p) for s_, p in tree_changes(repo, target, cur_tree, other and [":(literal)" + p for p in other])
+                       if p not in locks]
+        if paths is None and not args.all:  # edits outside the task can be the human's, made while the agent worked
+            foreign = out_of_scope(store, t, [p for _, p in changes])
+            changes = [(s_, p) for s_, p in changes if p not in foreign]
         if not changes and not lock_fix and not region_fix:
             print("Nothing to restore: files already match the %s state%s." % (to, " for those paths" if paths else ""))
+            if foreign:
+                print("Changed outside this task's scope, and left alone: %s. Undo them too: .sci/sci restore --all"
+                      % ", ".join(foreign[:8]))
             if to == "start" and not paths and (t.get("strikes") or t.get("stop")):
                 t.update({"strikes": 0, "stop": None, "resets": int(t.get("resets") or 0) + 1})
                 if t.get("last_check"):
@@ -6378,7 +6413,7 @@ def cmd_restore(args):
         restore = [p for s_, p in changes if s_ != "A"]
         delete = [p for s_, p in changes if s_ == "A"]
         for chunk in chunked(restore, 150):
-            git(repo.root, ["restore", "--source=%s" % target, "--worktree", "--"] + chunk)
+            git(repo.root, ["--literal-pathspecs", "restore", "--source=%s" % target, "--worktree", "--"] + chunk)
         for p in delete:
             fp = repo.root / p
             with contextlib.suppress(OSError):
@@ -6410,8 +6445,12 @@ def cmd_restore(args):
         store.log("RESTORE", task=t["id"], msg=to, files=len(changes), locked=lock_fix, attempt=n)
         store.save()
     if changes:
-        print("Restored %d file(s) to the %s state of %s%s." % (len(changes), to, t["id"],
-                                                            " (paths: %s)" % ", ".join(other) if other else ""))
+        names = restore + ["%s (removed)" % p for p in delete]
+        print("Restored %d file(s) to the %s state of %s: %s" % (
+            len(changes), to, t["id"], ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")))
+    if foreign:
+        print("Left alone, because %s outside this task's scope: %s. Yours too? .sci/sci restore --all"
+              % ("they are" if len(foreign) > 1 else "it is", ", ".join(foreign[:8]) + (", ..." if len(foreign) > 8 else "")))
     fixed = [p for p in lock_fix if p not in unrecoverable]
     if fixed:
         print("Restored locked content: %s" % ", ".join(fixed))
@@ -6426,6 +6465,7 @@ def cmd_restore(args):
     if patch:
         print("Your previous version is saved: %s (re-apply: git apply %s)" % (repo.rel(patch), repo.rel(patch)))
     if fresh:
+        out(tried_lines(st, t))
         print("Strikes reset: this is a fresh start. Write down the new approach before coding: "
               ".sci/sci note \"<approach and why the last one failed>\" --kind decision")
     print("Next: run `.sci/sci check` to confirm the state, then try a different approach.")
@@ -7197,9 +7237,12 @@ WORK
                                   all. An earlier task's tests that the suite runs anyway run only there
   wait [JOB] [--secs N]           output of the background check/verify/run (they return after wait_secs
                                   with STILL RUNNING; their result is saved when they finish) | cancel
-  done -m "summary" [--add FILE]... [--allow-outside "why"] [--no-lock "why"] [--no-commit]
-  restore [--to green|start] [--paths P]...    undo safely (current version saved as a patch first);
-                                  --to start after STOP is a fresh start: strikes reset
+  done -m "summary"               lock and verify if that is still missing, commit, start the next task
+                                  [--add FILE]... [--allow-outside "why"] [--allow-secret "why"] [--no-lock "why"]
+                                  [--no-commit]
+  restore [--to green|start] [--paths P]... [--all]    undo this task's changes safely (saved as a patch first);
+                                  --to start after STOP is a fresh start: strikes reset; --all: also files
+                                  outside the task's scope
   unlock [FILES] --reason "..."   before or after editing: a test that is wrong or must follow an intended
                                   change; open until `done`, which guards the new version (human reviews it)
 DEBUG (required after STOP)
@@ -7318,6 +7361,7 @@ def build_parser():
     s = sub.add_parser("restore")
     s.add_argument("--to", choices=["green", "start"])
     s.add_argument("--paths", nargs="+")
+    s.add_argument("--all", action="store_true")
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("run")
