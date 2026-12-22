@@ -318,6 +318,32 @@ def head_sha(repo):
     return git(repo.root, ["rev-parse", "--verify", "-q", "HEAD"], check=False).stdout.strip() or None
 
 
+CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # the CACHEDIR.TAG standard: cargo, pytest, mypy ...
+
+
+def tool_folders(repo, paths):
+    """The folders among untracked `paths` that hold what a tool made: build output and caches (marked CACHEDIR.TAG),
+    virtualenvs, node_modules. A project that forgot them in .gitignore must not have them compared or committed."""
+    res = set()
+    for p in paths:
+        d, _, name = p.rpartition("/")
+        if d and name == "CACHEDIR.TAG":
+            with contextlib.suppress(OSError):
+                with open(str(repo.root / p), "rb") as f:
+                    if f.read(len(CACHE_TAG)) == CACHE_TAG:
+                        res.add(d + "/")
+        elif d and name == "pyvenv.cfg":
+            res.add(d + "/")
+        elif "node_modules/" in p:
+            res.add(p[:p.index("node_modules/")] + "node_modules/")
+    return tuple(sorted(res))
+
+
+def without_tool_folders(repo, paths):
+    dirs = tool_folders(repo, paths)
+    return [p for p in paths if not p.startswith(dirs)] if dirs else paths
+
+
 def snapshot(repo, cfg):
     """Tree id of the current worktree: tracked files plus small untracked files, never .sci/.
 
@@ -359,8 +385,8 @@ def snapshot(repo, cfg):
                               ":(exclude)" + SD], env=env).stdout
         limit = int(cfg.get("snapshot_max_kb", 512)) * 1024
         small, big = [], []
-        for p in out.split("\0"):
-            if not p or p.endswith("/") or match_any(p, ign):
+        for p in without_tool_folders(repo, [x for x in out.split("\0") if x]):
+            if p.endswith("/") or match_any(p, ign):
                 continue
             try:
                 size = os.lstat(str(repo.root / p)).st_size
@@ -439,8 +465,8 @@ def tracked_set(repo):
 def untracked_list(repo, cfg):
     out = git(repo.root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".",
                           ":(exclude)" + SD]).stdout
-    return sorted(p for p in out.split("\0")
-                  if p and not p.endswith("/") and not match_any(p, cfg.get("ignore_globs")))
+    return sorted(p for p in without_tool_folders(repo, [x for x in out.split("\0") if x])
+                  if not p.endswith("/") and not match_any(p, cfg.get("ignore_globs")))
 
 
 def dirty_tracked(repo, cfg=None):
@@ -459,7 +485,7 @@ def new_state(objective):
         "next_task": 1, "next_hyp": 1, "next_note": 1, "hyps": [], "notes": [], "now": None,
         "goldens": {}, "protected": {}, "protected_regions": {}, "acks": {}, "review": [], "baseline": None, "runs": 0,
         "paused": False, "last_verify": None, "violations": [], "last_build_tree": None,
-        "passes": {}, "durations": {}, "regions_v": REGIONS_V, "auto_ignored": [],
+        "passes": {}, "durations": {}, "ran": {}, "regions_v": REGIONS_V, "auto_ignored": [],
     }
 
 
@@ -1024,6 +1050,63 @@ def failure_count(lines):
                 break
     return n if seen else None
 
+
+# Summary lines that say how many tests ran, for runners that exit 0 when a name filter matches nothing. The count is
+# every "<n> passed|failed ..." in the line (SUM), the pattern's first group, or none at all (0).
+SUM = "sum"
+RAN_COUNT_RE = re.compile(r"(\d+) (?:passed|failed|measured|xfailed|xpassed|errors?)\b")
+RAN_RES = [
+    (re.compile(r"^test result: \w+\. "), SUM),                                                    # cargo test
+    (re.compile(r"^Summary \[.*\] (\d+)(?:/\d+)? tests? run:"), 1),                                # cargo nextest
+    (re.compile(r"^Ran (\d+) tests? in [\d.]+s$"), 1),                                             # unittest
+    (re.compile(r"^(?:=+ )?\d+ (?:passed|failed|skipped|x?failed|x?passed|errors?)\b.* in [\d.]+s"), SUM),  # pytest
+    (re.compile(r"^Tests:?\s.*(?: total|\(\d+\))$"), SUM),                                         # jest, vitest
+    (re.compile(r"^No test(?: files|s)? found, exiting with code 0"), 0),
+    (re.compile(r"^ok\s+\S+\s+[\d.]+s\s+\[no tests to run\]"), 0),                                # go
+    (re.compile(r"^\?\s+\S+\s+\[no test files\]"), 0),
+    (re.compile(r"^(?:ok|FAIL)\s+\S*[A-Za-z]\S*\s+(?:[\d.]+s|\(cached\))"), "one"),
+    (re.compile(r"^(?:\[\w+\]\s+)?Tests run: (\d+), Failures:"), 1),                                # Maven
+    (re.compile(r"^No test (?:matches the given testcase filter|is available in)"), 0),            # dotnet
+    (re.compile(r"^(?:Passed|Failed)!\s+-\s+Failed:.*Total:\s+(\d+)"), 1),
+    (re.compile(r"^(\d+) examples?, \d+ failures?"), 1),                                           # rspec
+    (re.compile(r"^No tests executed!"), 0),                                                       # phpunit
+    (re.compile(r"^No tests were found!!!"), 0),                                                   # ctest
+    (re.compile(r"^\d+% tests passed, \d+ tests failed out of (\d+)"), 1),
+    (re.compile(r"^(\d+) (?:passing|pass)(?: \([\d.]+m?s\))?$"), 1),                               # mocha, bun
+]
+NODE_RAN_RE = re.compile(r"^[ℹ#] (?:pass|fail) (\d+)$")
+NODE_FILE_PASS_RE = re.compile(r"^(?:✔|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \([\d.]+m?s\))?$")
+LEFT_OUT_RE = re.compile(r"(\d+) (?:filtered out|skipped|ignored|deselected)\b")
+
+
+def tests_ran(lines, cmd=""):
+    """(tests run, tests a filter left out or that were skipped) according to the runners that printed these lines, or
+    None when no line is a summary sci knows."""
+    ran, left, seen, node, files = 0, 0, False, None, 0
+    for ln in lines:
+        s = ln.strip()
+        m = NODE_RAN_RE.match(s)
+        if m:
+            node = (node or 0) + int(m.group(1))
+            continue
+        files += bool(NODE_FILE_PASS_RE.match(s))
+        m = re.match(r"^OK \((?:.*, )?skipped=(\d+)", s)
+        if m:  # unittest counts skipped tests as run
+            ran, left = ran - int(m.group(1)), left + int(m.group(1))
+            continue
+        for rx, how in RAN_RES:
+            m = rx.match(s)
+            if m:
+                seen = True
+                ran += (sum(int(x) for x in RAN_COUNT_RE.findall(s)) if how == SUM else
+                        int(m.group(1)) if how == 1 else 1 if how == "one" else 0)
+                left += sum(int(x) for x in LEFT_OUT_RE.findall(s))
+                break
+    if node is not None:
+        # node --test counts a file whose tests a name pattern all left out as one passing test.
+        seen, ran = True, ran + node - (files if "--test-name-pattern" in cmd else 0)
+    return (max(ran, 0), left) if seen else None
+
 KEY_RE = re.compile(r"^E\s{2,}\S|\b\w*(?:Error|Exception)\b|Traceback \(most recent|panicked at|"
                     r"Segmentation fault|core dumped|\bKilled\b|\bAborted\b|FloatingPointError|"
                     r"RuntimeWarning|not close|Mismatch")
@@ -1034,6 +1117,8 @@ class Run(object):
         self.n, self.cmd, self.rc, self.secs, self.log, self.timed_out = n, cmd, rc, secs, log, timed_out
         self.ok = (rc == 0 and not timed_out)
         self.lines = lines
+        self.ran = tests_ran(lines, cmd)
+        self.empty = False  # a task's check that exited 0 although no test ran: set by run_cmd
         self.failing = extract_failures(lines)
         self.summary = extract_summary(lines)
 
@@ -1097,7 +1182,16 @@ def extract_failures(lines):
     return out
 
 
+CARGO_RESULT_RE = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; "
+                             r"(\d+) filtered out")
+
+
 def extract_summary(lines):
+    cargo = [m.groups() for m in (CARGO_RESULT_RE.match(ln.strip()) for ln in lines) if m]
+    if len(cargo) > 1:  # one line per test target; the last ones are usually empty doc tests
+        n = [sum(int(g[k]) for g in cargo) for k in range(1, 5)]
+        return ["test result: %s. %d passed; %d failed; %d ignored; %d filtered out (%d test targets)" % (
+            "FAILED" if any(g[0] != "ok" for g in cargo) else "ok", n[0], n[1], n[2], n[3], len(cargo))]
     found = []
     for ln in lines:
         s = ln.strip()
@@ -1272,7 +1366,17 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
     for stale in old[:-keep] if len(old) > keep else []:
         with contextlib.suppress(OSError):
             stale.unlink()
-    return Run(n, cmd, rc, secs, log, timed_out, read_log_lines(log))
+    r = Run(n, cmd, rc, secs, log, timed_out, read_log_lines(log))
+    if r.ok and r.ran and r.ran[0] == 0 and kind in ("check", "verify"):
+        r.ok, r.empty = False, True
+    return r
+
+
+def empty_text(r):
+    left = " (%d filtered out or skipped)" % r.ran[1] if r.ran and r.ran[1] else ""
+    return ("NO TEST RAN: the command exited 0, but its test runner ran 0 tests%s, so it proves nothing. Write the "
+            "test it names, or correct the name (.sci/sci task amend <ID> --verify \"...\" --reason \"...\"). In Rust, "
+            "tests in a file that no `mod` line declares are never compiled." % left)
 
 
 def report_run(repo, cfg, r, label, quiet_pass=False):
@@ -1280,6 +1384,8 @@ def report_run(repo, cfg, r, label, quiet_pass=False):
     if r.timed_out:
         head += " | TIMED OUT (killed). Use a narrower command or raise check_timeout/verify_timeout."
     out = [head, "  $ " + trunc(r.cmd, 220)]
+    if r.empty:
+        out.append("  " + empty_text(r))
     if r.summary:
         out.append("  summary: " + " | ".join(trunc(s, 120) for s in r.summary))
     if r.ok and quiet_pass:
@@ -1838,6 +1944,42 @@ def weakening_issues(path, hunks, old_text=None, new_text=None, strict=False):
     return out
 
 
+IMPORT_RE = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\b|import\b|(?:pub\s+)?use\s|#\s*include\b|"
+                       r"(?:const|let|var)\s[^=]*=\s*(?:await\s+)?(?:require|import)\s*\()")
+
+
+def guard_issues(path, old, new):
+    """What an edit did to a guarded test: [] when it only added lines, or changed nothing but comments, layout or an
+    import that now names more; else what weakening_issues finds, any other changed line included."""
+    if old == new or (path.endswith((".py", ".rs")) and same_syntax(old, new, path=path)):
+        return []
+    hunks = parse_hunks("\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)))
+    for h in hunks:
+        for ln in [x for x in h["rem"] if IMPORT_RE.match(x)]:
+            names = set(re.findall(r"[\w.]+", ln))
+            for a in h["add"]:
+                got = set(re.findall(r"[\w.]+", a))
+                if IMPORT_RE.match(a) and names <= got and "as" not in got - names:
+                    h["rem"].remove(ln)
+                    break
+    return weakening_issues(path, hunks, old, new, strict=True)
+
+
+def guarded_version(st, t, path):
+    """(sha of its guarded content, True if that is only the tests inside it, owning task) or None: what the guard
+    compares `path` with, unless the active task unlocked it."""
+    if t and path in (t.get("unlocked") or []):
+        return None
+    for kind, region in (("locked", False), ("locked_regions", True)):
+        if t and path in (t.get(kind) or {}):
+            return t[kind][path], region, t["id"]
+    for kind, region in (("protected", False), ("protected_regions", True)):
+        info = (st.get(kind) or {}).get(path)
+        if info and (st.get("acks") or {}).get(path) is None:
+            return info["sha"], region, info["task"]
+    return None
+
+
 def protected_copy_path(repo, sha):
     return repo.dir / "protected" / sha
 
@@ -1877,8 +2019,14 @@ def run_guard(repo, st, cfg, t, cur_tree):
                 continue
             checked.add(p)
             cur = file_sha(repo.root / p)
-            if cur != h:
+            if cur == h:
+                continue
+            old = read_text(protected_copy_path(repo, h))
+            if cur is None or old is None:
                 found.append(viol("LOCKED FILE DELETED" if cur is None else "LOCKED FILE CHANGED", p, "", t["id"]))
+                continue
+            found += [viol("LOCKED FILE CHANGED", p, issue, t["id"])
+                      for issue in guard_issues(p, old, read_text(repo.root / p))]
     for p, info in sorted((st.get("protected") or {}).items()):
         if p in checked:
             continue
@@ -1894,8 +2042,7 @@ def run_guard(repo, st, cfg, t, cur_tree):
         if old is None:
             found.append(viol("PROTECTED TEST CHANGED", p, "", info["task"]))
             continue
-        diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0))
-        for issue in weakening_issues(p, parse_hunks(diff), old, new, strict=True):
+        for issue in guard_issues(p, old, new):
             found.append(viol("PROTECTED TEST CHANGED", p, issue, info["task"]))
     # Tests inside source files (Rust): locked by this task or protected by an earlier one. Like protected files,
     # new tests may be added; existing lines may not change.
@@ -1920,8 +2067,7 @@ def run_guard(repo, st, cfg, t, cur_tree):
         if old is None:
             found.append(viol(kind, p, "", owner))
             continue
-        diff = "\n".join(difflib.unified_diff(old.splitlines(), cur.splitlines(), lineterm="", n=0))
-        for issue in weakening_issues(p, parse_hunks(diff), old, cur, strict=True):
+        for issue in guard_issues(p, old, cur):
             found.append(viol(kind, p, issue, owner))
     if t and t.get("start_tree") and cur_tree:
         for status, p in tree_changes(repo, t["start_tree"], cur_tree):
@@ -1938,7 +2084,9 @@ def run_guard(repo, st, cfg, t, cur_tree):
             if not is_test(p, cfg):
                 continue
             if status == "D":
-                found.append(viol("EXISTING TEST FILE DELETED", p))
+                # Out of the snapshot is not deleted: the file may be ignored since, or have outgrown the size limit.
+                if not match_any(p, ign) and not (repo.root / p).exists():
+                    found.append(viol("EXISTING TEST FILE DELETED", p))
                 continue
             if status != "M":
                 continue
@@ -2286,6 +2434,29 @@ def note_result(st, key, fp, ok, secs, env=""):
             d[key] = rec
         for k in list(d)[:-300]:
             del d[k]
+
+
+def note_ran(st, t, key, r, label="this check"):
+    """Remember how many tests a passing command ran; `done` keeps the numbers of its task. Returns a line when fewer
+    run than when a task was last done: a test was removed or renamed, or its file is no longer compiled or
+    collected. Nothing else would show that."""
+    if not r.ran or not r.ok:
+        return []
+    keep_ran(t.setdefault("ran", {}) if t else st.setdefault("ran", {}), {key: r.ran[0]})
+    was = (st.get("ran") or {}).get(key)
+    if was is None or r.ran[0] >= was:
+        return []
+    return ["FEWER TESTS: %s ran %d test(s), %d before this task. If you did not remove any, one no longer runs (renamed, "
+            "or its file is not compiled or collected any more): look at `git diff` for test names and `mod` lines."
+            % (label, r.ran[0], was)]
+
+
+def keep_ran(d, new):
+    for k, n in new.items():
+        d.pop(k, None)
+        d[k] = n
+    for k in list(d)[:-300]:
+        del d[k]
 
 
 PY_PROG_RE = re.compile(r"(?:^|/)(?:python[\d.]*|pypy[\d.]*|py)(?:\.exe)?$", re.I)
@@ -2786,6 +2957,11 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         if st.get("violations"):
             return "Guard violation: %s. %s" % (trunc(fmt_viol(st["violations"][0]), 140), guard_fix_hint(st["violations"]))
         lc = t.get("last_check")
+        if lc and lc.get("empty"):
+            return ("No test ran, so nothing was checked. Write the test that the verify command names, or correct the "
+                    "name (`.sci/sci task amend %s --verify \"...\" --reason \"...\"`), then `.sci/sci check`." % t["id"])
+        if lc and lc.get("ok") and t.get("uncompiled"):
+            return uncompiled_text(t["uncompiled"])
         if not is_locked(t):
             if lc is None:
                 return ("Read the code (.sci/sci find <symbol>), write or pick the acceptance test, then `.sci/sci check` "
@@ -4072,7 +4248,7 @@ def cmd_task_start(args):
                   "resets": 0, "was_locked": [],
                   "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
                   "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
-                  "pending": None})
+                  "pending": None, "ran": {}, "uncompiled": []})
         st["active"] = t["id"]
         st["violations"] = []
         notes = unignore_scoped(store, t)
@@ -4193,6 +4369,9 @@ def cmd_task_amend(args):
             refuse("Nothing to amend.", "Pass --title/--verify/--inv/--drop-inv/--scope/--dep")
         spec_changed = any(c.startswith(("verify", "invariant", "title")) for c in changes)
         t["spec_hash"] = spec_hash(t)
+        if args.verify and t["status"] == "active":
+            # What the old command showed says nothing about the new one.
+            t.update({"last_check": None, "verified_tree": None, "verified_full": False, "red": False})
         if spec_changed and (t["status"] in ("active", "done") or t.get("last_check")):
             add_review(st, t["id"], "spec-change", "; ".join(changes) + " | reason: " + args.reason)
         if st.get("violations"):
@@ -4309,6 +4488,38 @@ def lock_candidates(repo, cfg, t, cur_tree):
     return res, missing
 
 
+RS_MOD_RE = re.compile(r"\bmod\s+(?:r#)?(\w+)")
+RS_QUOTED_RE = re.compile(r"\"(?:[^\"\n]*/)?([^\"/\n]+\.rs)\"")
+
+
+def uncompiled_modules(repo, paths):
+    """The Rust source files among `paths` that no `mod` line (or #[path], include!, Cargo.toml) of their crate
+    names: cargo never compiles them, so their tests never run and their errors never show."""
+    res, crates = [], {}
+    for p in paths:
+        if not p.endswith(".rs") or "/src/" not in "/" + p:
+            continue
+        cut = ("/" + p).rfind("/src/")
+        crate, rel = p[:max(cut - 1, 0)], p[cut:]
+        if (rel in ("src/lib.rs", "src/main.rs") or re.match(r"src/bin/(?:[^/]+\.rs|[^/]+/main\.rs)$", rel)
+                or not (repo.root / crate / "Cargo.toml").is_file()):
+            continue
+        if crate not in crates:
+            named = (set(), set())
+            g = git(repo.root, ["grep", "-I", "-h", "--untracked", "--no-color", "-E", r"mod[[:space:]]|\.rs\"", "--",
+                                ":(glob)%s**/*.rs" % (crate + "/" if crate else ""),
+                                ":(literal)%sCargo.toml" % (crate + "/" if crate else "")], check=False)
+            for ln in g.stdout.splitlines():
+                named[0].update(RS_MOD_RE.findall(ln.split("//", 1)[0]))
+                named[1].update(RS_QUOTED_RE.findall(ln))
+            crates[crate] = named
+        base = rel.rsplit("/", 1)[-1]
+        name = base[:-3] if base != "mod.rs" else rel.split("/")[-2]
+        if name not in crates[crate][0] and base not in crates[crate][1]:
+            res.append(p)
+    return res
+
+
 def region_lockable(repo, cfg, p):
     """Whether `p` is source code with tests inside (Rust): lock its tests, not the whole file."""
     return has_inline_tests(p) and not is_test(p, cfg) and bool(test_region_text(p, read_text(repo.root / p)))
@@ -4382,6 +4593,19 @@ def cmd_lock(args):
         for p in paths:
             if not (repo.root / p).is_file():
                 refuse("Not a file: %s" % p)
+            hit = next((g for g in cfg.get("ignore_globs") or [] if match_any(p, [g])), None)
+            if hit:
+                refuse("sci ignores %s (ignore_globs %s), so a lock on it would not hold." % (p, hit),
+                       ".sci/sci config remove ignore_globs %s, then .sci/sci lock %s" % (shlex.quote(hit), p))
+            was = guarded_version(st, t, p)
+            if was:
+                old, text = read_text(protected_copy_path(repo, was[0])), read_text(repo.root / p)
+                issues = guard_issues(p, old, test_region_text(p, text) if was[1] else text) if old is not None else []
+                if issues:
+                    refuse("%s is already locked by %s and its tests changed since (%s). Locking it again would hide "
+                           "that." % (p, was[2], "; ".join(issues[:3])),
+                           "Undo it: .sci/sci restore --paths %s. If the test itself is wrong or must follow an "
+                           "intended change: .sci/sci unlock %s --reason \"<why>\", then .sci/sci lock %s" % (p, p, p))
             if region_lockable(repo, cfg, p):
                 region = test_region_text(p, read_text(repo.root / p))
                 t["locked_regions"][p] = sha256_text(region)
@@ -4398,7 +4622,7 @@ def cmd_lock(args):
             add_review(st, t["id"], "no-lock", "nothing locked (%s); acceptance rests on `%s` alone"
                        % (none_reason, t["verify"]))
         lc = t.get("last_check")
-        t["red"] = bool(lc and not lc.get("ok"))
+        t["red"] = bool(t.get("red") or (lc and not lc.get("ok") and not lc.get("empty")))
         store.log("LOCK", task=t["id"], msg=", ".join(paths) or "(none: %s)" % none_reason)
         store.save()
     if not paths:
@@ -4512,7 +4736,7 @@ def run_build(store, cmd):
 
 def record_attempt(store, t, ok, tree, run, guard_only=False):
     """Update strikes. Once the tests are locked, a failure is a strike when the code changed since the last attempt,
-    unless only the guard failed (`guard_only`: the tests passed). Returns lines to print."""
+    unless only the guard failed (`guard_only`: the tests passed) or no test ran. Returns lines to print."""
     repo, st = store.repo, store.st
     msgs = []
     prev = t.get("last_check")
@@ -4530,7 +4754,7 @@ def record_attempt(store, t, ok, tree, run, guard_only=False):
             t["stop"] = None
             store.log("STOP_CLEARED", task=t["id"], msg="check passed")
             msgs.append("STOP cleared: the check passes now.")
-    elif is_locked(t) and changed and not guard_only:
+    elif is_locked(t) and changed and not guard_only and not (run and run.empty):
         t["strikes"] = int(t.get("strikes") or 0) + 1
         base = t.get("last_green_tree") or t["start_tree"]
         p = save_attempt_patch(repo, t, base, tree, "strike%d-%d" % (t["strikes"], int(time.time())))
@@ -4539,8 +4763,10 @@ def record_attempt(store, t, ok, tree, run, guard_only=False):
         if t["strikes"] >= 3 and not t.get("stop"):
             t["stop"] = {"since_hyp": st["next_hyp"], "runs": 0, "t": now_iso()}
             store.log("STOP", task=t["id"], msg="%d failed attempts" % t["strikes"])
+    if not ok:
+        t["verified_tree"] = None  # an earlier verify PASS does not outlive a failing check
     t["last_check"] = {"ok": ok, "tree": tree, "t": now_iso(), "run": run.n if run else None,
-                       "failing": (run.failing[:20] if run else [])}
+                       "failing": (run.failing[:20] if run else []), "empty": bool(run and run.empty)}
     return msgs
 
 
@@ -4566,7 +4792,20 @@ def scope_warnings(store, t, cur_tree):
         if outside:
             w.append("OUT OF SCOPE: %s. Revert unless needed (`.sci/sci restore --paths <file>`); if truly needed, "
                      "`.sci/sci task scope <glob>`." % ", ".join(outside[:6]))
+    new_rs = [p for p in ns if p.endswith(".rs")]
+    t["uncompiled"] = uncompiled_modules(
+        repo, [p for s_, p in tree_changes(repo, t["start_tree"], cur_tree) if s_ == "A"]) if new_rs else []
+    if t["uncompiled"]:
+        w.append(uncompiled_text(t["uncompiled"]))
     return w
+
+
+def uncompiled_text(paths):
+    p = paths[0]
+    name = p.rsplit("/", 2)[-2] if p.endswith("/mod.rs") else p.rsplit("/", 1)[-1][:-3]
+    return ("NOT COMPILED: no `mod` line names %s, so cargo skips it: its tests never run and its errors never show. "
+            "Declare it (`mod %s;` in the file above it, such as src/lib.rs), then `.sci/sci check`."
+            % (", ".join(paths[:4]), name))
 
 
 def run_changes(repo, cfg, tree):
@@ -4770,10 +5009,17 @@ def cmd_check(args):
             lines.append("CHECK COUNTS AS FAIL: the tests pass, but protected/locked tests were changed (see GUARD).")
         if edited:
             lines.append(edited_text("THE CHECK", edited))
+        elif args.cmd and args.cmd.strip() != t["verify"].strip():
+            # Another command answers a question; it is not the task's check: no strike, no restore point, and its
+            # PASS neither clears STOP nor stands for the task's.
+            lines.append("note: this was `--cmd`, for diagnosis: it does not count as %s's check. That is `.sci/sci "
+                         "check` (`%s`)." % (tid, trunc(t["verify"], 100)))
         else:
             lines += record_attempt(store, t, ok, cur_tree, r,
                                     guard_only=bool(viol) and r is not None and r.ok and p_ok is not False)
             t["last_check"]["pending_failed"] = p_ok is False
+            if r is not None and ok:
+                lines += note_ran(st, t, "cmd:" + cmd, r)
         warn = scope_warnings(store, t, cur_tree)
         store.log("CHECK", task=tid, msg="PASS" if ok else "FAIL", run=r.n if r else None, cmd=cmd,
                   strikes=t["strikes"])
@@ -5057,7 +5303,7 @@ def cmd_verify(args):
         for ln in ls:
             print(ln, flush=True)
 
-    ok, results, glast, built, ref = not viol, [], {}, None, cur_tree
+    ok, results, glast, built, ref, counted, empty = not viol, [], {}, None, cur_tree, [], None
     if viol:
         say(["FAIL guard: " + fmt_viol(v) for v in viol] + ["GUARD FIX: " + guard_fix_hint(viol)])
     if ok and build:
@@ -5095,6 +5341,10 @@ def cmd_verify(args):
                     say(["REGRESSION: your change broke %s's check. Fix the code. Change %s's tests only if they "
                          "must follow an intended change of this task (`.sci/sci unlock <file> --reason \"...\"`)."
                          % (s["tid"], s["tid"])])
+            if s_ok:
+                counted.append((s, r))
+            elif r.empty:
+                empty = r
         results.append((s, s_ok, secs))
         if not s_ok:
             ok = False
@@ -5120,6 +5370,11 @@ def cmd_verify(args):
                 st["last_build_tree"], st["last_build_cmd"] = cur_tree, build
         for s, s_ok, secs in results if not edited else []:
             note_result(st, s["key"], s["fp"], s_ok, secs, s["env"])
+        for s, r in counted if not edited else []:
+            fewer = note_ran(st, t, s["key"], r, s["label"])
+            lines += fewer
+            if fewer and t and not t.get("unlocked"):  # an unlock already tells the human about the tests
+                add_review(st, t["id"], "fewer-tests", fewer[0].split(". If you", 1)[0].split(": ", 1)[1])
         for name, last in glast.items():
             if name in st["goldens"] and not edited:
                 st["goldens"][name]["last"] = last
@@ -5141,7 +5396,7 @@ def cmd_verify(args):
                     record_attempt(store, t, True, cur_tree, None)
             else:
                 t["verified_tree"] = None
-                lines += record_attempt(store, t, False, cur_tree, None) if not viol and not edited else []
+                lines += record_attempt(store, t, False, cur_tree, empty) if not viol and not edited else []
                 if results and not results[-1][1] and not viol and not edited:
                     lines += set_pending(store, t, results[-1][0], cur_tree)
                     t["last_check"]["by_verify"] = True
@@ -5311,6 +5566,8 @@ def cmd_done(args):
                 store_protected_text(repo, region)
                 protected_now.append(p + " (tests)")
         t.update({"status": "done", "done_at": now_iso(), "commit": commit, "done_tree": cur_tree})
+        keep_ran(st.setdefault("ran", {}), t.pop("ran", None) or {})
+        t["preexisting_untracked"] = []  # only needed while the task is active, and long in some repositories
         final = (all(x["status"] == "done" for x in st["tasks"]) and t.get("verified_full")
                  and t.get("verified_sig") == gate_sig(st, cfg) and not left)
         if final:

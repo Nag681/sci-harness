@@ -1159,7 +1159,7 @@ class TestFailedVerify(unittest.TestCase):
         sb = Sandbox(self)
         self._regressed(sb)
         sb.write("pkg/calc.py", self.calc(2))
-        sb.write("tests/test_add.py", ADD_TEST.replace("add(2, 3), 5)", "add(2, 3), 5)  # touched"))
+        sb.write("tests/test_add.py", ADD_TEST.replace("add(2, 3), 5)", "add(3, 2), 5)"))
         rc, out = sb.sci("check")
         self.assertEqual(rc, 1, out)
         self.assertIn("PROTECTED TEST CHANGED", out)
@@ -2669,6 +2669,202 @@ class TestForeignFolder(unittest.TestCase):
         sb.git("add", "-f", ".sci/sci", ".sci/sci.py")   # as a pull that brings its own tool leaves it
         self.assertEqual(self.skill(sb, "resume")[0], 0)
         self.assertEqual((sb.read(".sci/sci.py"), sb.read(".sci/sci")), (SCI.read_text(encoding="utf-8"), sci.SCI_WRAPPER))
+
+
+class TestEmptyChecks(unittest.TestCase):
+    """A check that exits 0 although no test ran proves nothing."""
+
+    def test_counts_from_real_runner_output(self):
+        def ran(text, cmd=""):
+            got = sci.tests_ran(text.split("\n"), cmd)
+            return got and got[0]
+        self.assertEqual(ran("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0s"), 0)
+        self.assertEqual(ran("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0s\n"
+                             "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0s"), 3)
+        self.assertEqual(ran("Tests:       2 skipped, 2 total"), 0)                       # jest -t <no match>
+        self.assertEqual(ran("Tests:       1 failed, 1 skipped, 3 passed, 5 total"), 4)
+        self.assertEqual(ran("      Tests  2 skipped (2)"), 0)                            # vitest -t <no match>
+        self.assertEqual(ran("      Tests  1 passed | 1 skipped (2)"), 1)
+        node = "✔ a.test.mjs (30.9ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0"
+        self.assertEqual(ran(node, "node --test --test-name-pattern=zzz a.test.mjs"), 0)
+        self.assertEqual(ran(node, "node --test a.test.mjs"), 1)  # a file of plain asserts is a test
+        self.assertEqual(ran("Ran 3 tests in 0.001s\n\nOK (skipped=3)"), 0)
+        self.assertEqual(ran("2 skipped in 0.01s"), 0)
+        self.assertEqual(ran("ok  \tex/pkg\t0.002s [no tests to run]\n?   \tex/b\t[no test files]"), 0)
+        self.assertEqual(ran("ok  \tex/pkg\t0.002s"), 1)
+        for other in ("checks: 12 ok\n0 fail\nall good", "ok 1 - adds\n1..1", "done"):
+            self.assertIsNone(ran(other), other)
+        many = sci.extract_summary(["test result: ok. 60 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; x",
+                                    "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; x"])
+        self.assertEqual(many, ["test result: ok. 60 passed; 0 failed; 1 ignored; 0 filtered out (2 test targets)"])
+
+    def test_a_filter_that_matches_nothing_fails_without_a_strike(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("tests/test_none.py", "import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.skip('later')\n"
+                                       "    def test_a(self):\n        self.fail()\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "a skipped test")
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_none -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        for _ in range(2):
+            rc, out = sb.sci("check")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NO TEST RAN", out)
+            self.assertIn("(1 filtered out or skipped)", out)
+            self.assertIn("NEXT: No test ran", out)
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "# more\n")
+        sb.ok("lock", "--none", "the check has no test file yet")
+        self.assertEqual(sb.state()["tasks"][0]["red"], False)
+        rc, out = sb.sci("verify")
+        self.assertEqual((rc, sb.state()["tasks"][0]["strikes"]), (1, 0), out)
+
+    def test_a_test_that_silently_stops_running_is_reported(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.write("tests/load.py", "import unittest\nfrom tests import test_rk2\n\n\nclass More(unittest.TestCase):\n"
+                                  "    def test_x(self):\n        self.assertTrue(test_rk2)\n")
+        sb.ok("task", "add", "loader", "--verify", "%s tests.load tests.test_core -q" % UT, "--scope", "tests/load.py")
+        sb.ok("task", "start")
+        sb.ok("check")
+        sb.ok("lock")
+        sb.ok("verify")
+        sb.ok("done", "-m", "test: loader")
+        self.assertEqual(sorted(sb.state()["ran"].values()), [1, 2])
+        sb.ok("task", "add", "scale", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("tests/__init__.py", "import unittest\n\n\ndef quiet(cls):\n    return cls\n")
+        sb.write("tests/load.py", sb.read("tests/load.py") + "\n\ndef load_tests(loader, tests, pattern):\n"
+                                                              "    return unittest.TestSuite()\n")
+        out = sb.ok("verify")
+        self.assertIn("FEWER TESTS: regression T2 ran 1 test(s), 2 before this task", out)
+        self.assertEqual(sb.state()["review"][-1]["kind"], "fewer-tests")
+
+    def test_check_with_cmd_is_a_diagnosis(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        self.assertEqual(sb.sci("check")[0], 1)
+        sb.ok("lock")
+        out = sb.ok("check", "--cmd", "%s tests.test_core -q" % UT)
+        self.assertIn("does not count as T1's check", out)
+        t = sb.state()["tasks"][0]
+        self.assertFalse(t["last_check"]["ok"])
+        self.assertIsNone(t["last_green_tree"])
+
+
+class TestLockHoles(unittest.TestCase):
+    def test_locking_again_does_not_hide_a_changed_test(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.ok("task", "add", "speed", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        text = sb.read("tests/test_rk2.py")
+        sb.write("tests/test_rk2.py", text.replace("1.9", "0.5"))  # T1's test
+        for args in (("lock", "tests/test_rk2.py"), ("lock",)):
+            rc, out = sb.sci(*args)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("already locked by T1", out)
+            self.assertIn("unlock tests/test_rk2.py --reason", out)
+        sb.write("tests/test_rk2.py", text + "\n\ndef extra():\n    return 1\n")
+        sb.ok("lock", "tests/test_rk2.py")  # an addition is no change
+        sb.ok("config", "add", "ignore_globs", "tests/test_core.py")
+        rc, out = sb.sci("lock", "tests/test_core.py")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("would not hold", out)
+
+    def test_comments_layout_and_extra_imports_are_no_change(self):
+        old = "import json, sys\nfrom a import b\n\n\ndef test_x():\n    assert b(1) == 2\n"
+        same = ("import json, re, sys\nfrom a import b, c\n\n\ndef test_x():\n    # why\n    assert b(1) == 2\n",
+                old + "\n\ndef test_y():\n    assert b(2) == 3\n")
+        for new in same:
+            self.assertEqual(sci.guard_issues("t.py", old, new), [], new)
+        for new in (old.replace("import b", "import c as b"), old.replace("import b", "import fake"),
+                    old.replace("== 2", "== 3"), old.replace("b(1)", "b(0)")):
+            self.assertTrue(sci.guard_issues("t.py", old, new), new)
+        rs = "#[test]\nfn x() {\n    assert_eq!(area(1.0, 2.0), 2.0);\n}\n"
+        self.assertEqual(sci.guard_issues("t.rs", rs, rs.replace("area(1.0, 2.0), 2.0", "\n        area(1.0, 2.0),\n        2.0,\n    ")), [])
+        self.assertTrue(sci.guard_issues("t.rs", rs, rs.replace("), 2.0)", "), 3.0)")))
+        self.assertEqual(sci.guard_issues("t.sh", "import json, math\nrun\n", "import json, math, re\nrun\n"), [])
+
+    def test_changing_the_verify_command_voids_the_pass(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write_rk2()
+        sb.ok("check")
+        sb.ok("verify")
+        sb.ok("task", "amend", "T1", "--verify", "%s tests.test_rk2 tests.test_core -q" % UT, "--reason", "core too")
+        rc, out = sb.sci("done", "-m", "feat: rk2")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not verified", out)
+
+    def test_ignored_or_oversized_is_not_deleted(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("out/deps/private_test.rs", "fn a() {}\n")
+        sb.write("tests/data.json", "[1]\n")
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.ok("config", "add", "ignore_globs", "out/**")
+        sb.write("tests/data.json", "[%s]\n" % ", ".join(["1"] * 300000))
+        sb.write_rk2_test()
+        sb.write_rk2()
+        self.assertNotIn("DELETED", sb.ok("check"))
+
+    def test_build_folders_stay_out_of_snapshots(self):
+        sb = Sandbox(self)
+        sb.init()
+        tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        sb.write("target/CACHEDIR.TAG", tag)
+        sb.write("target/debug/private_test.rs", "fn a() {}\n")
+        sb.write("env/pyvenv.cfg", "home = /usr\n")
+        sb.write("env/lib/test_x.py", "x = 1\n")
+        sb.write("web/node_modules/m/index.test.js", "1\n")
+        sb.write("notes/CACHEDIR.TAG", "not the standard signature\n")
+        sb.write("notes/kept.py", "x = 1\n")
+        repo = sci.Repo(sb.root)
+        files = sci.tree_entries(repo, sci.snapshot(repo, dict(sci.DEFAULT_CONFIG))[0])
+        self.assertEqual([p for p in files if p.startswith(("target/", "env/", "web/"))], [])
+        self.assertIn("notes/kept.py", files)
+        self.assertEqual([p for p in sci.untracked_list(repo, dict(sci.DEFAULT_CONFIG))], ["notes/CACHEDIR.TAG", "notes/kept.py"])
+
+
+class TestUncompiledRust(unittest.TestCase):
+    def test_modules_no_file_declares(self):
+        sb = Sandbox(self)
+        sb.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")
+        sb.write("crates/geo/Cargo.toml", "[package]\nname = \"geo\"\n\n[[bin]]\nname = \"t\"\npath = \"src/tool.rs\"\n")
+        sb.write("crates/geo/src/lib.rs", "pub mod area;\n#[path = \"odd_name.rs\"]\nmod other;\n// mod ghost;\n")
+        for name in ("area", "area/tri", "odd_name", "tool", "ghost", "area/mod", "bin/cli"):
+            sb.write("crates/geo/src/%s.rs" % name, "mod tri;\n" if name == "area" else "fn a() {}\n")
+        sb.write("crates/geo/src/lone/mod.rs", "fn a() {}\n")
+        sb.write("crates/geo/tests/it.rs", "fn a() {}\n")
+        repo = sci.Repo(sb.root)
+        paths = sorted(p.relative_to(sb.root).as_posix() for p in sb.root.rglob("*.rs"))
+        self.assertEqual(sci.uncompiled_modules(repo, paths), ["crates/geo/src/ghost.rs", "crates/geo/src/lone/mod.rs"])
+
+    def test_check_says_so_and_next_asks_for_the_mod_line(self):
+        sb = Sandbox(self)
+        sb.write("Cargo.toml", "[package]\nname = \"geo\"\n")
+        sb.write("src/lib.rs", "pub fn a() {}\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "crate")
+        sb.init()
+        sb.ok("task", "add", "area", "--verify", "%s tests.test_core -q" % UT, "--scope", "src")
+        sb.ok("task", "start")
+        sb.write("src/area.rs", "#[cfg(test)]\nmod tests { #[test] fn a() { panic!() } }\n")
+        out = sb.ok("check")
+        self.assertIn("NOT COMPILED: no `mod` line names src/area.rs", out)
+        self.assertIn("NEXT: NOT COMPILED", out)
+        sb.write("src/lib.rs", "mod area;\npub fn a() {}\n")
+        self.assertNotIn("NOT COMPILED", sb.ok("check"))
 
 
 class TestHooks(unittest.TestCase):
