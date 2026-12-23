@@ -1337,6 +1337,19 @@ def self_hint():
     return "%s %s" % (PY_HINT, shlex.quote(path))
 
 
+def wait_for(p, timeout):
+    """p.wait(timeout) that returns the moment the process ends. Python's own looks only every 50 ms by then, which is
+    longer than many a test takes."""
+    if WINDOWS:  # there it does not poll
+        return p.wait(timeout=timeout)
+    waiter = threading.Thread(target=p.wait, daemon=True)
+    waiter.start()
+    waiter.join(timeout)
+    if waiter.is_alive():
+        raise subprocess.TimeoutExpired(p.args, timeout)
+    return p.returncode
+
+
 def kill_tree(p):
     try:
         if os.name == "posix":
@@ -1406,7 +1419,7 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
         if p is not None:
             job_update(child=p.pid, log=str(log))
             try:
-                rc = p.wait(timeout=timeout)
+                rc = wait_for(p, timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 kill_tree(p)
@@ -2274,9 +2287,14 @@ def guard_fix_hint(viols):
 #     twice in one verify.
 
 def tree_entries(repo, tree):
-    """{path: (mode, blob id, size)} of every file in a tree object."""
+    """{path: (mode, blob id, size)} of every file in a tree object, given by its id. Not to be changed: it is shared."""
+    return _tree_entries(repo.root, tree)
+
+
+@functools.lru_cache(maxsize=4)  # what an id stands for never changes, and on a large repository reading it takes a while
+def _tree_entries(root, tree):
     files = {}
-    for rec in git(repo.root, ["ls-tree", "-r", "-l", "-z", tree]).stdout.split("\0"):
+    for rec in git(root, ["ls-tree", "-r", "-l", "-z", tree]).stdout.split("\0"):
         meta, sep, path = rec.partition("\t")
         parts = meta.split()
         if sep and len(parts) >= 4:
@@ -4226,7 +4244,7 @@ def start_job(repo, argv, label):
         p = subprocess.Popen(self_cmd() + ["_spawn", str(n)] + argv,
                              cwd=os.getcwd(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, **detach_kwargs())
-        if p.wait(timeout=60) != 0:
+        if wait_for(p, 60) != 0:
             raise OSError("the worker did not start (exit %s)" % p.returncode)
     except (OSError, subprocess.SubprocessError):
         write_job(repo, n, {"n": n, "argv": argv, "label": label, "state": "done", "rc": 1, "t0": time.time()})
@@ -4350,8 +4368,9 @@ def follow_job(repo, n, secs):
     """Relay a job's output until it finishes (exit with its code) or `secs` pass (exit JOB_RUNNING)."""
     out_p, seen_p = job_path(repo, n, "out"), job_path(repo, n, "seen")
     seen = job_seen(repo, n)
-    cur = {"pos": int(seen.get("pos") or 0), "buf": b""}
-    deadline = time.time() + max(secs, 0)
+    cur = {"pos": int(seen.get("pos") or 0), "buf": b"", "saved": 0}
+    began = time.time()
+    deadline = began + max(secs, 0)
 
     def pull(final=False):
         try:
@@ -4367,10 +4386,12 @@ def follow_job(repo, n, secs):
             lines.pop()
         for ln in lines:
             print(ln.decode("utf-8", "replace").rstrip("\r"), flush=True)
-        with contextlib.suppress(OSError):
-            atomic_write(seen_p, json.dumps({"pos": cur["pos"] - len(cur["buf"]), "until": time.time()}), sync=False)
+        if data or final or time.time() - cur["saved"] > 0.4:
+            cur["saved"] = time.time()
+            with contextlib.suppress(OSError):
+                atomic_write(seen_p, json.dumps({"pos": cur["pos"] - len(cur["buf"]), "until": cur["saved"]}), sync=False)
 
-    delay, gone = 0.05, None
+    gone = None
     try:
         while True:
             pull()
@@ -4394,8 +4415,7 @@ def follow_job(repo, n, secs):
                       "may run that long). Put no loop, `sleep` or `&` around it. To stop it: `.sci/sci cancel`."
                       % ("about %s left | " % fmt_secs(left) if left else "", max(int(secs), 1)))
                 return JOB_RUNNING
-            time.sleep(delay)
-            delay = min(delay * 1.5, 0.5)
+            time.sleep(min(max((time.time() - began) / 20, 0.02), 0.5))  # at most 5% late
     except KeyboardInterrupt:
         cancel_job(repo, n)
         print("Interrupted: stopped background job %d." % n)
