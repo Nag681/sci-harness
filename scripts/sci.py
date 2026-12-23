@@ -81,6 +81,7 @@ DEFAULT_CONFIG = {
     "check_timeout": 900,
     "verify_timeout": 3600,
     "verify_budget": 600,
+    "check_budget": 10,
     "tail_lines": 25,
     "max_diff_lines": 400,
     "snapshot_max_kb": 512,
@@ -2633,6 +2634,12 @@ PYTEST_NORECURSE = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modul
 
 def cmd_words(cmd):
     """Shell words of a plain command; None if it has shell operators, redirections or env assignments."""
+    words = _cmd_words(cmd)
+    return None if words is None else list(words)
+
+
+@functools.lru_cache(maxsize=4096)
+def _cmd_words(cmd):
     if WINDOWS:
         cmd = cmd.replace("\\", "/")
     try:
@@ -3414,7 +3421,8 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         if lc and lc.get("ok") and t.get("verified_tree") and t.get("verified_full") and (
                 not live_tree or live_tree == t["verified_tree"] or live_ok):
             return 'Verified. Run `.sci/sci done -m "<type>: <summary>"`.'
-        if not is_locked(t):
+        p = t.get("pending")  # the step the last verify failed on (set_pending)
+        if not is_locked(t) and not (lc and (lc.get("broke") or p and lc.get("by_verify"))):
             if lc is None:
                 return ("Read the code (.sci/sci find <symbol>), write or pick the acceptance test, then `.sci/sci check` "
                         "(FAIL expected for new behavior, PASS for a refactor).")
@@ -3422,26 +3430,30 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                 return finish_text(t)
             return ("If the check fails for the expected reason (feature missing, not a broken test), lock the "
                     "acceptance tests: `.sci/sci lock`, then implement in small steps.")
-        p = t.get("pending")  # the step the last verify failed on (set_pending)
         if lc is None or not lc.get("ok"):
             g = p["name"] if p and p["kind"] == "golden" else None
             if g and g in st["goldens"] and not (st["goldens"][g].get("last") or {}).get("ok"):
                 return ('Golden %s changed. Not intended: fix the code, then `.sci/sci check` (it reruns the golden). '
                         'Intended (bug fix, better method): `.sci/sci golden update %s --reason "..."`, then '
                         '`.sci/sci verify`. Strike %d/3.' % (g, g, t.get("strikes", 0)))
-            if g and lc and (lc.get("by_verify") or lc.get("pending_failed")):
+            if g and lc and (lc.get("by_verify") or lc.get("pending_failed") or lc.get("broke")):
                 return "Golden %s is up to date. Run `.sci/sci verify` again." % g
             if lc is None and not p:
                 return "The tests are locked. Implement in small steps, and run `.sci/sci check` after each."
+            if p and lc and lc.get("broke"):
+                return ("This task's own check passes, but the change broke an earlier one (%s). %s" % (
+                    p["label"], "Fix the code (not the tests), then `.sci/sci check`: it runs both." if p.get("fails", 1) < 4 else
+                    "It failed in %d checks in a row. In the middle of a larger change? Go on. Trying to fix it? Find the cause "
+                    "first (`.sci/sci hyp add`, a small `.sci/sci run` experiment), or go back: `.sci/sci restore`." % p["fails"]))
             if p:
-                return ("Fix the code (not the tests), then `.sci/sci check`; it also reruns what failed the last "
-                        "verify (%s). Strike %d/3." % (p["label"], t.get("strikes", 0)))
+                return ("Fix the code (not the tests), then `.sci/sci check`; it also reruns what failed (%s). Strike "
+                        "%d/3." % (p["label"], t.get("strikes", 0)))
             cause = hyps_for(st, t["id"], "confirmed")[-1:]
             if cause and not t.get("strikes"):
                 return "Fix the confirmed cause (%s: %s), then `.sci/sci check`." % (cause[0]["id"], trunc(cause[0]["text"], 160))
             return "Fix the code (not the tests), then `.sci/sci check`. Strike %d/3." % t.get("strikes", 0)
         if p and p.get("passed_tree") != lc.get("tree"):
-            return "Run `.sci/sci check`: it also reruns what failed the last verify (%s)." % p["label"]
+            return "Run `.sci/sci check`: it also reruns what failed (%s)." % p["label"]
         return finish_text(t)
     nxt = next_eligible(st)
     if nxt:
@@ -3753,7 +3765,12 @@ def golden_path(repo, name):
     return repo.dir / "golden" / (name + ".json")
 
 
-def golden_check_one(store, name, label_prefix="golden"):
+def golden_key(repo, name):
+    """The name under which sci remembers a golden's last PASS and duration; other numbers or tolerances, another name."""
+    return "golden:%s|%s" % (name, sha256_text(read_text(golden_path(repo, name)) or "")[:16])
+
+
+def golden_check_one(store, name, label_prefix="golden", timeout=None):
     """Run golden `name` and compare its numbers. Returns (ok, lines, record for goldens[name]["last"], seconds);
     the caller stores the record (it runs without the state lock)."""
     repo, cfg = store.repo, store.cfg
@@ -3764,10 +3781,11 @@ def golden_check_one(store, name, label_prefix="golden"):
     except (OSError, ValueError):
         return False, ["FAIL %s %s: reference file .sci/golden/%s.json is missing or corrupt" % (
             label_prefix, name, name)], {"ok": False, "t": now_iso()}, 0.0
-    r = run_cmd(store, ref["cmd"], "golden-" + name, None, int(ref.get("timeout") or cfg["verify_timeout"]))
+    limit = int(ref.get("timeout") or cfg["verify_timeout"])
+    r = run_cmd(store, ref["cmd"], "golden-" + name, None, min(limit, timeout or limit))
     if not r.ok:
         return (False, note + report_run(repo, cfg, r, "%s %s (command failed)" % (label_prefix, name)),
-                {"ok": False, "t": now_iso()}, r.secs)
+                {"ok": False, "t": now_iso(), "timed_out": r.timed_out}, r.secs)
     vals = parse_numbers(r.lines[1:], ref.get("filter"))
     refv = [float(v) for v in ref["values"]]
     ok, msg, bad = compare_numbers(refv, vals, float(ref["rtol"]), float(ref["atol"]))
@@ -5485,9 +5503,10 @@ def how_it_failed(run):
                  or "exit %s" % run.rc, 200)
 
 
-def record_attempt(store, t, ok, tree, run, guard_only=False):
+def record_attempt(store, t, ok, tree, run, guard_only=False, broke=""):
     """Update strikes. Once the tests are locked, a failure is a strike when the code changed since the last attempt,
-    unless only the guard failed (`guard_only`: the tests passed) or no test ran. Returns lines to print."""
+    unless only the guard failed (`guard_only`: the tests passed) or no test ran. `broke`: the earlier check that
+    this change broke. Returns lines to print."""
     repo, st = store.repo, store.st
     msgs = []
     prev = t.get("last_check")
@@ -5516,11 +5535,11 @@ def record_attempt(store, t, ok, tree, run, guard_only=False):
             store.log("STOP", task=t["id"], msg="%d failed attempts" % t["strikes"])
     if not ok:
         t["verified_tree"] = None  # an earlier verify PASS does not outlive a failing check
-        if run and not run.empty and is_locked(t) and changed:
-            why = how_it_failed(run)
-            if why not in (t.get("failed_with") or []):
-                t["failed_with"] = ((t.get("failed_with") or []) + [why])[-6:]
-    t["last_check"] = {"ok": ok, "tree": tree, "t": now_iso(), "run": run.n if run else None,
+        why = "its own check passed, but it broke the " + broke if broke else (
+            how_it_failed(run) if run and not run.ok and not run.empty else "")
+        if why and is_locked(t) and changed and why not in (t.get("failed_with") or []):
+            t["failed_with"] = ((t.get("failed_with") or []) + [why])[-6:]
+    t["last_check"] = {"ok": ok, "tree": tree, "t": now_iso(), "run": run.n if run else None, "broke": broke,
                        "failing": (run.failing[:20] if run else []), "empty": bool(run and run.empty)}
     return msgs
 
@@ -5733,7 +5752,7 @@ def cmd_check(args):
         if pend:
             pfp, penv = step_fp(store, cur_tree, pend["full"]), env_stamp(repo.root, pend["full"])
     # The command runs without the state lock, so note/hyp/now keep working meanwhile.
-    lines, r, built, ok_b, ref, p_ok = [], None, None, True, cur_tree, None
+    lines, r, built, ok_b, ref, p_ok, ran = [], None, None, True, cur_tree, None, []
     if build:
         built, blines = run_build(store, build)
         ok_b = built.ok
@@ -5749,6 +5768,27 @@ def cmd_check(args):
             job_step(pend["label"], 2, 2, (st.get("durations") or {}).get(pend["key"]))
             p_ok, plines, p_last, p_secs, p_whole = run_pending(store, pend, tid)
             lines += plines
+        todo = quick_steps(store, t, cur_tree, pend and pend["key"]) if (
+            r.ok and p_ok is not False and not viol and not args.cmd) else []
+        limit = max(int(3 * float(cfg.get("check_budget") or 0)), 1)
+        for i, s in enumerate(todo, 1):
+            job_step(s["label"], i, len(todo), s["est"], sum(x["est"] for x in todo[i:]))
+            ran.append((s,) + run_step(store, s, tid, limit))
+            if not ran[-1][1]:
+                break
+    # Slower than last time (a longer compile, a busy machine) is no failure: such a step waits for `done`.
+    slow = ran[-1] if ran and not ran[-1][1] and (ran[-1][4].timed_out if ran[-1][4] else ran[-1][5].get("timed_out")) else None
+    broke = ran[-1] if ran and not ran[-1][1] and not slow else None
+    if broke:
+        lines += broke[2]
+    elif ran:
+        good = [x for x in ran if x[1]]
+        if good:
+            lines.append("PASS, run early because they are quick: %s (%.1fs). `done` reuses them." % (
+                ", ".join(x[0]["label"] for x in good), sum(x[3] for x in good)))
+        if slow:
+            ran[-1] = slow[:5] + (None,)  # only its duration is saved
+            lines.append("note: %s took longer than %ds this time, so it waits for `done`." % (slow[0]["label"], limit))
     edited, outs, rewrote = run_changes(repo, cfg, ref) if r is not None else ([], [], [])
     with state_lock(repo):
         st, cfg = store.load()
@@ -5760,6 +5800,8 @@ def cmd_check(args):
             cmd_fp = step_fp(store, cur_tree, cmd)
             if pend:
                 pfp = step_fp(store, cur_tree, pend["full"])
+            for x in ran:
+                x[0]["fp"] = step_fp(store, cur_tree, x[0]["cmd"])
             viol = run_guard(repo, st, cfg, t, cur_tree) if dropped else viol
         if built is not None:
             note_result(st, "build:" + build, None, built.ok, built.secs)
@@ -5770,15 +5812,16 @@ def cmd_check(args):
         if p_ok is not None and not edited:
             cur = t.get("pending")
             if cur and cur.get("key") == pend["key"]:
-                cur["passed_tree"] = cur_tree if p_ok else None
+                cur["passed_tree"], cur["fails"] = (cur_tree, 0) if p_ok else (None, int(cur.get("fails") or 0) + 1)
                 if p_whole:
                     cur.update(cmd=cur["full"], narrow=False, whole=True)
             if p_last is not None and pend["name"] in st["goldens"]:
                 st["goldens"][pend["name"]]["last"] = p_last
             if p_ok and pend["kind"] != "golden" and not pend["narrow"]:
                 note_result(st, pend["key"], pfp, True, p_secs, penv)
+        lines += save_steps(st, t, ran) if not edited else []
         st["violations"] = viol
-        ok = bool(r is not None and r.ok) and p_ok is not False and not viol and not edited
+        ok = bool(r is not None and r.ok) and p_ok is not False and not viol and not edited and not broke
         if viol and r is not None and r.ok:
             lines.append("CHECK COUNTS AS FAIL: the tests pass, but protected/locked tests were changed (see GUARD).")
         if edited:
@@ -5789,9 +5832,12 @@ def cmd_check(args):
             lines.append("note: this was `--cmd`, for diagnosis: it does not count as %s's check. That is `.sci/sci "
                          "check` (`%s`)." % (tid, trunc(t["verify"], 100)))
         else:
-            lines += record_attempt(store, t, ok, cur_tree, r,
-                                    guard_only=bool(viol) and r is not None and r.ok and p_ok is not False)
+            early = bool(broke) or p_ok is False and bool(pend.get("early"))
+            lines += record_attempt(store, t, ok, cur_tree, r, broke=(broke[0] if broke else pend)["label"] if early else "",
+                                    guard_only=r is not None and r.ok and (p_ok is not False or early))
             t["last_check"]["pending_failed"] = p_ok is False
+            if broke:
+                lines += set_pending(store, t, broke[0], cur_tree, early=True)
             if r is not None and ok:
                 lines += note_ran(st, t, cmd_key(cmd), r)
         warn = scope_warnings(store, t, cur_tree)
@@ -5818,7 +5864,7 @@ def cmd_check(args):
     return 0 if ok else 1
 
 
-def verify_plan(store, t, tree, args):
+def verify_plan(store, t, tree, args, suite=True):
     """The steps of a verify in order, each marked with a reusable PASS if one exists: the task's check, earlier
     tasks' checks (cheap ones first), goldens, the suite. A check whose tests another step runs anyway gets no step
     of its own: it is listed in that step's `covers` as (task id, test files, names). Returns (steps, deferred)."""
@@ -5827,15 +5873,14 @@ def verify_plan(store, t, tree, args):
     durs = st.get("durations") or {}
 
     def step(label, kind, cmd, key, **more):
-        return dict({"label": label, "kind": kind, "cmd": cmd, "key": key, "covers": [],
-                     "est": durs.get(key) or durs.get("cmd:" + cmd) or (durs.get("baseline:" + cmd) if kind == "suite"
-                                                                         else None)}, **more)
+        est = next((durs[k] for k in (key, "cmd:" + cmd, "baseline:" + cmd if kind == "suite" else "") if k in durs), None)
+        return dict({"label": label, "kind": kind, "cmd": cmd, "key": key, "covers": [], "est": est}, **more)
     if t:
         steps.append(step("task " + t["id"], "task", t["verify"], cmd_key(t["verify"]), tid=t["id"]))
     if not args.quick:
         files = tree_entries(store.repo, tree)
         known = (st.get("baseline") or {}).get("failures") or []
-        suite_cmd = (cfg.get("regress_cmd") or "").strip()
+        suite_cmd = (cfg.get("regress_cmd") or "").strip() if suite else ""
         suite = step("regression suite", "suite", suite_cmd, "suite:%s|%s" % (
             suite_cmd, sha256_text(json.dumps(sorted(known)))[:12])) if suite_cmd else None
         checks = [step("regression " + d["id"], "done", d["verify"], cmd_key(d["verify"]), tid=d["id"])
@@ -5852,9 +5897,8 @@ def verify_plan(store, t, tree, args):
         checks = sorted((s for s in checks if not s.get("dropped")), key=lambda s: s["est"] or 0)
         steps += checks
         for name in sorted(st["goldens"]):
-            ref = read_text(golden_path(store.repo, name)) or ""
             steps.append(step("golden " + name, "golden", st["goldens"][name].get("cmd") or "",
-                              "golden:%s|%s" % (name, sha256_text(ref)[:16]), name=name))
+                              golden_key(store.repo, name), name=name))
         steps += [suite] if suite else []
     for s in steps:
         s["fp"], s["env"] = step_fp(store, tree, s["cmd"]), env_stamp(store.repo.root, s["cmd"])
@@ -6064,11 +6108,12 @@ def judge_suite(store, r, covered):
     return False, lines
 
 
-def set_pending(store, t, s, tree):
-    """Remember the verify step that failed (an earlier task's check, a golden or the suite) so that `check` reruns
-    it until it passes. A failing suite is rerun as just its failing tests when narrow_suite can select them,
+def set_pending(store, t, s, tree, early=False):
+    """Remember the step that failed (an earlier task's check, a golden or the suite) so that `check` reruns it
+    until it passes. A failing suite is rerun as just its failing tests when narrow_suite can select them,
     unless those passed alone on this very code: then they depend on other tests and only the whole suite tells.
-    Returns lines to print."""
+    `early`: `check` found it on the way, perhaps in the middle of a larger change, so it is no failed fix until a
+    verify fails on it too. Returns lines to print."""
     if s["kind"] == "task":
         return []
     prev = t.get("pending") or {}
@@ -6080,7 +6125,7 @@ def set_pending(store, t, s, tree):
         narrow = narrow_suite(s["cmd"], s.get("new") or [], tree_entries(store.repo, tree))
     t["pending"] = {"key": s["key"], "kind": s["kind"], "label": s["label"], "name": s.get("name"),
                     "cmd": narrow or s["cmd"], "full": s["cmd"], "narrow": bool(narrow), "whole": whole,
-                    "tree": tree, "passed_tree": None}
+                    "tree": tree, "passed_tree": None, "early": early, "fails": 1}
     if whole and not prev.get("whole"):
         return ["The failing tests pass when they run alone but fail in the full suite, so they depend on other "
                 "tests (shared state, files or processes left behind). `.sci/sci check` now reruns the whole suite."]
@@ -6088,7 +6133,7 @@ def set_pending(store, t, s, tree):
 
 
 def run_pending(store, p, tid):
-    """Rerun the step that failed the last verify. Returns (ok, lines, golden record or None, seconds, whole):
+    """Rerun the step that failed (set_pending). Returns (ok, lines, golden record or None, seconds, whole):
     `whole` is True when a narrowed rerun failed without naming a test, so only the whole suite can tell."""
     if p["kind"] == "golden":
         return golden_check_one(store, p["name"]) + (False,)
@@ -6121,6 +6166,77 @@ def regression_text(st, s):
     return L
 
 
+def run_step(store, s, tid, timeout):
+    """Run one step of a verify: (passed, lines to print, seconds, its run or None, what to save for a golden)."""
+    st, repo, cfg = store.st, store.repo, store.cfg
+    if s["kind"] == "golden":
+        ok, lines, last, secs = golden_check_one(store, s["name"], timeout=timeout)
+        return ok, lines, secs, None, last
+    r = run_cmd(store, s["cmd"], "regress" if s["kind"] == "suite" else "verify", tid, timeout)
+    ok = r.ok
+    if s["kind"] == "suite":
+        ok, lines = judge_suite(store, r, s["covers"])
+        known = set((st.get("baseline") or {}).get("failures") or [])
+        s["new"] = [f for f in r.failing if f not in known]
+        if ok and known:
+            s["known_left"] = [sorted(known & set(r.failing)), 0 if r.ok else failure_count(r.lines)]
+    elif ok:
+        lines = report_run(repo, cfg, r, s["label"], quiet_pass=True)[:1]
+        blocker = reuse_blocker(s["cmd"]) if r.secs >= 10 else None
+        if blocker:
+            lines.append("  note: runs every time, even on unchanged code: `%s` is outside the repository." % trunc(blocker, 80))
+    else:
+        lines = report_run(repo, cfg, r, s["label"]) + ([regression_text(st, s)] if s["kind"] == "done" else [])
+    return ok, lines, r.secs, r, None
+
+
+def save_steps(st, t, ran):
+    """Save what steps of a verify showed: [(step, passed, lines, seconds, run, golden record)]. Lines to print."""
+    lines = []
+    for s, ok, _, secs, r, last in ran:
+        note_result(st, s["key"], s["fp"], ok, secs, s["env"])
+        if last is not None and s["name"] in st["goldens"]:
+            st["goldens"][s["name"]]["last"] = last
+        if not ok:
+            continue
+        fewer = note_ran(st, t, s["key"], r, s["label"]) if r else []
+        lines += fewer
+        if fewer and t and not t.get("unlocked"):  # an unlock already tells the human about the tests
+            add_review(st, t["id"], "fewer-tests", fewer[0].split(". If you", 1)[0].split(": ", 1)[1])
+        if s.get("known_left") and t:
+            t["known_left"] = s["known_left"]
+        for tid in [s.get("tid")] + [c[0] for c in s["covers"]]:
+            d = find_task(st, tid) if tid else None
+            if d and d.get("deferred"):
+                d["deferred"] = 0
+    return lines
+
+
+def quick_steps(store, t, tree, skip=None):
+    """The steps of the full verify that `check` runs right after a PASS, because a mistake is easiest to find when it
+    was just made: those that fit `check_budget` seconds together, as long as they took last time. The checks of
+    tasks whose files this task changed come first, then the suite. `done` reuses their PASS on the same code."""
+    budget = float(store.cfg.get("check_budget") or 0)
+    if not budget or not t.get("start_tree") or tree == t["start_tree"]:
+        return []
+    args = argparse.Namespace(quick=False, fresh=False)
+    steps = verify_plan(store, t, tree, args)[0]
+    if steps[-1]["kind"] == "suite" and not steps[-1]["cached"] and (steps[-1]["est"] is None or steps[-1]["est"] > budget):
+        steps = verify_plan(store, t, tree, args, suite=False)[0]  # checks that a slow suite covers can be quick alone
+    mine = set(p for _, p in tree_changes(store.repo, t["start_tree"], tree))
+
+    def rank(s):
+        owners = [find_task(store.st, x) for x in [s.get("tid")] + [c[0] for c in s["covers"]] if x]
+        return (0 if s["kind"] == "done" and any(d and mine & task_files(store, d) for d in owners) else
+                1 if s["kind"] == "suite" else 2), s["est"]
+    left, res = budget, []
+    for s in sorted((s for s in steps[1:] if not s["cached"] and s["est"] is not None and s["key"] != skip), key=rank):
+        if s["est"] <= left:
+            left -= s["est"]
+            res.append(s)
+    return res
+
+
 def cmd_verify(args):
     store = load_store()
     repo = store.repo
@@ -6143,7 +6259,7 @@ def cmd_verify(args):
         for ln in ls:
             print(ln, flush=True)
 
-    ok, results, glast, built, ref, counted, empty = not viol, [], {}, None, cur_tree, [], None
+    ok, results, built, ref = not viol, [], None, cur_tree
     edited, outs, rewrote = [], [], []
     if viol:
         say(["FAIL guard: " + fmt_viol(v) for v in viol] + ["GUARD FIX: " + guard_fix_hint(viol)])
@@ -6169,40 +6285,13 @@ def cmd_verify(args):
             say(["PASS %s: reused (passed on identical code %s)" % (s["label"], ago(s["cached"].get("t")))])
             continue
         job_step(s["label"], i, len(steps), s["est"], sum(x["est"] or 0 for x in steps[i:] if not x["cached"]))
-        if s["kind"] == "golden":
-            s_ok, glines, glast[s["name"]], secs = golden_check_one(store, s["name"])
-            say(glines)
-        else:
-            r = run_cmd(store, s["cmd"], "regress" if s["kind"] == "suite" else "verify", tid,
-                        int(cfg["verify_timeout"]))
-            secs = r.secs
-            if s["kind"] == "suite":
-                s_ok, slines = judge_suite(store, r, covered)
-                say(slines)
-                known = set((st.get("baseline") or {}).get("failures") or [])
-                s["new"] = [f for f in r.failing if f not in known]
-                if s_ok and known:
-                    s["known_left"] = [sorted(known & set(r.failing)), 0 if r.ok else failure_count(r.lines)]
-            elif r.ok:
-                s_ok = True
-                say(report_run(repo, cfg, r, s["label"], quiet_pass=True)[:1])
-                blocker = reuse_blocker(s["cmd"]) if r.secs >= 10 else None
-                if blocker:
-                    say(["  note: runs every time, even on unchanged code: `%s` is outside the repository." % trunc(blocker, 80)])
-            else:
-                s_ok = False
-                say(report_run(repo, cfg, r, s["label"]))
-                if s["kind"] == "done":
-                    say([regression_text(st, s)])
-            if s_ok:
-                counted.append((s, r))
-            elif r.empty:
-                empty = r
-        results.append((s, s_ok, secs))
-        if not s_ok:
+        res = run_step(store, s, tid, int(cfg["verify_timeout"]))
+        say(res[1])
+        results.append((s,) + res)
+        if not res[0]:
             ok = False
             break
-        if secs >= 5 and i < len(steps):
+        if res[2] >= 5 and i < len(steps):
             edited, outs, rewrote = run_changes(repo, cfg, ref)
             if edited:
                 break  # nothing after this can count: say so now, not when the slowest step is done
@@ -6219,28 +6308,15 @@ def cmd_verify(args):
                 # Verified are the files without the ignored ones: what `done` and later commands see.
                 cur_tree = snapshot(repo, cfg)[0]
                 fp = code_fp(store, cur_tree)
-                for s, _, _ in results:
-                    s["fp"] = step_fp(store, cur_tree, s["cmd"])
+                for x in results:
+                    x[0]["fp"] = step_fp(store, cur_tree, x[0]["cmd"])
         lines += rewritten_text(t, rewrote)
         if built is not None:
             note_result(st, "build:" + build, None, built.ok, built.secs)
             if built.ok:
                 st["last_build_tree"], st["last_build_cmd"] = cur_tree, build
-        for s, s_ok, secs in results if not edited else []:
-            note_result(st, s["key"], s["fp"], s_ok, secs, s["env"])
-        for s, r in counted if not edited else []:
-            fewer = note_ran(st, t, s["key"], r, s["label"])
-            lines += fewer
-            if fewer and t and not t.get("unlocked"):  # an unlock already tells the human about the tests
-                add_review(st, t["id"], "fewer-tests", fewer[0].split(". If you", 1)[0].split(": ", 1)[1])
-        for s, s_ok, _ in results if not edited else []:
-            for tid_ in [s.get("tid")] + [c[0] for c in s["covers"]] if s_ok else []:
-                d = find_task(st, tid_) if tid_ else None
-                if d and d.get("deferred"):
-                    d["deferred"] = 0
-        for name, last in glast.items():
-            if name in st["goldens"] and not edited:
-                st["goldens"][name]["last"] = last
+        if not edited:
+            lines += save_steps(st, t, results)
         if edited:
             ok = False
             lines.append(edited_text("VERIFY", edited))
@@ -6253,9 +6329,6 @@ def cmd_verify(args):
                 t.update({"verified_tree": cur_tree, "verified_fp": fp, "verified_full": not args.quick,
                           "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg),
                           "left_out": [x for s in late for x in [s["tid"]] + [c[0] for c in s["covers"]]]})
-                left = [s["known_left"] for s, _, _ in results if s.get("known_left")]
-                if left:
-                    t["known_left"] = left[0]
                 if not args.quick:
                     t["pending"] = None
                 lc = t.get("last_check")
@@ -6263,7 +6336,9 @@ def cmd_verify(args):
                     record_attempt(store, t, True, cur_tree, None)
             else:
                 t["verified_tree"] = None
-                lines += record_attempt(store, t, False, cur_tree, empty) if not viol and not edited else []
+                run = results[-1][4] if results else None
+                lines += record_attempt(store, t, False, cur_tree, run if run and run.empty else None) \
+                    if not viol and not edited else []
                 if results and not results[-1][1] and not viol and not edited:
                     lines += set_pending(store, t, results[-1][0], cur_tree)
                     t["last_check"]["by_verify"] = True
@@ -7032,6 +7107,7 @@ def cmd_golden(args):
             st["goldens"][name] = {"rtol": rtol, "atol": atol, "n": len(vals), "cmd": cmd,
                                    "sha": save_golden(repo, name, rec),
                                    "last": {"ok": True, "t": now_iso()}}
+            note_result(st, golden_key(repo, name), None, True, r.secs)
             if a == "update":
                 add_review(st, st.get("active"), "golden-update", "%s re-recorded: %s" % (name, args.reason))
             store.log("GOLDEN_" + a.upper(), task=st.get("active"), msg=name, n=len(vals), reason=args.reason or "")
@@ -7507,8 +7583,8 @@ UNDERSTAND
   note "fact" [--kind units|code|derivation|decision|env|gotcha|perf]    | note --list | note --drop N
   now "what I am doing + next command"
 WORK
-  check [--cmd "narrower cmd"]    run the active task's verify command, and what the last verify failed on
-                                  (fast loop; counts strikes)
+  check [--cmd "narrower cmd"]    run the active task's verify command and what failed last; after a PASS also the
+                                  quick checks of earlier tasks (check_budget, 10 s; `done` reuses them)
   lock [FILES] | lock --none "why"   lock the acceptance tests (after RED); --none: task has no test file.
                                   In Rust source files only the tests (#[cfg(test)], #[test]) are locked
   verify [--quick] [--fresh]      full gate: task + earlier tasks + goldens + regression suite. Reuses a step

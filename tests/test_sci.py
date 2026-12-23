@@ -893,28 +893,32 @@ class TestGoldenAndBaseline(unittest.TestCase):
         self.assertNotIn("exactly 0", out)
 
     def test_intended_golden_change_leads_back_to_verify(self):
-        sb = Sandbox(self)
-        sb.init()
-        sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ)
-        sb.add_rk2_task()
-        sb.ok("task", "start")
-        sb.write_rk2_test()
-        sb.sci("check")
-        sb.ok("lock")
-        sb.write_rk2()
-        sb.write("pkg/core.py", sb.read("pkg/core.py").replace("y + dt * (-rate * y)", "y + dt * (-rate * y) * 1.0000001"))
-        sb.ok("check")
-        rc, out = sb.sci("verify")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("NEXT: Golden euler changed", out)
-        rc, out = sb.sci("check")
-        self.assertEqual(rc, 1, out)
-        self.assertIn("FAIL golden euler", out)
-        out = sb.ok("golden", "update", "euler", "--reason", "euler now applies the corrected rate")
-        self.assertIn("NEXT: Golden euler is up to date. Run `.sci/sci verify` again.", out)
-        self.assertNotIn("uncommitted changes", out)
-        sb.ok("verify")
-        sb.ok("done", "-m", "feat: rk2 and corrected euler")
+        for early in (False, True):  # seen first by `verify`, or already by `check`
+            sb = Sandbox(self)
+            sb.init()
+            sb.ok("config", "set", "check_budget", "10" if early else "0")
+            sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ)
+            sb.add_rk2_task()
+            sb.ok("task", "start")
+            sb.write_rk2_test()
+            sb.sci("check")
+            sb.ok("lock")
+            sb.write_rk2()
+            sb.write("pkg/core.py", sb.read("pkg/core.py").replace("y + dt * (-rate * y)", "y + dt * (-rate * y) * 1.0000001"))
+            if not early:
+                sb.ok("check")
+                rc, out = sb.sci("verify")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("NEXT: Golden euler changed", out)
+            rc, out = sb.sci("check")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL golden euler", out)
+            self.assertIn("NEXT: Golden euler changed", out)
+            out = sb.ok("golden", "update", "euler", "--reason", "euler now applies the corrected rate")
+            self.assertIn("NEXT: Golden euler is up to date. Run `.sci/sci verify` again.", out)
+            self.assertNotIn("uncommitted changes", out)
+            sb.ok("verify")
+            sb.ok("done", "-m", "feat: rk2 and corrected euler")
 
     def test_golden_refuses_nondeterministic_output(self):
         sb = Sandbox(self)
@@ -1089,8 +1093,8 @@ class TestReuse(unittest.TestCase):
         sb.sci("check")
         sb.ok("lock")
         sb.write_rk2()
-        sb.ok("check")
-        self.assertIn("PASS regression suite: exit 0", sb.ok("verify"))
+        self.assertIn("PASS, run early because they are quick: regression suite", sb.ok("check"))
+        self.assertIn("PASS regression suite: reused", sb.ok("verify"))
         sb.ok("done", "-m", "feat: rk2")
         sb.ok("task", "add", "document rk2", "--verify", "grep -q rk2 NOTES.md", "--scope", "NOTES.md")
         sb.ok("task", "start")
@@ -1209,6 +1213,92 @@ class T(unittest.TestCase):
 '''
 
 
+class TestEarlyRegressions(unittest.TestCase):
+    """After a PASS, `check` runs the quick steps of the full verify: a broken earlier check is news at once, not at `done`."""
+
+    def calc(self, k=0, mul="a * b"):
+        return "def add(a, b):\n    return a + b + %d\n\n\ndef mul(a, b):\n    return %s\n" % (k, mul)
+
+    def second_task(self, sb):
+        sb.write("pkg/calc.py", "def add(a, b):\n    return a + b\n")
+        sb.write("tests/test_add.py", ADD_TEST)
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "add")
+        sb.init()
+        sb.ok("task", "add", "add works", "--verify", "%s tests.test_add -q" % UT, "--scope", "pkg/calc.py")
+        sb.ok("task", "add", "mul", "--verify", "%s tests.test_mul -q" % UT, "--scope", "pkg/calc.py")
+        sb.ok("task", "start")
+        sb.write("pkg/calc.py", "def add(a, b):\n    return b + a\n")
+        sb.ok("check")
+        sb.ok("done")  # starts T2
+        sb.write("tests/test_mul.py", MUL_TEST)
+        sb.sci("check")
+        sb.ok("lock")
+
+    def test_check_tells_at_once_that_an_earlier_check_broke(self):
+        sb = Sandbox(self)
+        self.second_task(sb)
+        sb.write("pkg/calc.py", self.calc(1))
+        rc, out = sb.sci("check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("PASS check T2", out)
+        self.assertIn("REGRESSION: your change broke T1's check", out)
+        self.assertIn("NEXT: This task's own check passes, but the change broke an earlier one", out)
+        self.assertIsNone(sb.state()["tasks"][1]["last_green_tree"])  # no point to go back to
+        for k in (2, 3, 4):  # it may be the middle of a larger change: no strikes, no STOP
+            sb.write("pkg/calc.py", self.calc(k))
+            rc, out = sb.sci("check")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL regression T1", out)
+        self.assertIn("It failed in 4 checks in a row. In the middle of a larger change? Go on.", out)
+        self.assertEqual(sb.state()["tasks"][1]["strikes"], 0)
+        self.assertIn("earlier attempts ended with: its own check passed, but it broke the regression T1", sb.ok("resume"))
+        sb.write("pkg/calc.py", self.calc())
+        self.assertIn("PASS regression T1", sb.ok("check"))
+        out = sb.ok("done", "-m", "feat: mul")
+        self.assertIn("PASS regression T1: reused", out)
+
+    def test_once_done_failed_on_it_a_failed_fix_counts(self):
+        sb = Sandbox(self)
+        self.second_task(sb)
+        sb.write("pkg/calc.py", self.calc(1))
+        sb.sci("check")
+        rc, out = sb.sci("done", "-m", "feat: mul")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NOT COMMITTED", out)
+        before = sb.state()["tasks"][1]["strikes"]
+        sb.write("pkg/calc.py", self.calc(2))
+        self.assertIn("Strike %d/3" % (before + 1), sb.sci("check")[1])
+
+    def test_done_reuses_what_check_ran_and_the_rest_waits_for_done(self):
+        sb = Sandbox(self)
+        self.second_task(sb)
+        sb.ok("golden", "add", "sum", "--cmd", "%s -c \"from pkg.calc import add; print(add(1, 2))\"" % PYQ)
+        sb.write("pkg/calc.py", self.calc())
+        self.assertIn("PASS, run early because they are quick: regression T1, golden sum", sb.ok("check"))
+        for run in ("PASS task T2: reused", "PASS regression T1: reused", "PASS golden sum: reused"):
+            self.assertIn(run, sb.ok("verify"))
+        st = sb.state()
+        st["durations"]["cmd:%s tests.test_add -q" % UT] = 60.0  # too slow for `check`
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        sb.write("pkg/calc.py", self.calc(1))
+        rc, out = sb.sci("check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL golden sum", out)
+        self.assertNotIn("regression T1", out)
+
+    def test_a_step_that_got_slow_is_no_failure(self):
+        sb = Sandbox(self)
+        self.second_task(sb)
+        for p in (".sci/config.json", ".git/sci-backup/config.json"):
+            sb.write(p, json.dumps(dict(json.loads(sb.read(p)), check_budget=0.4)))
+        sb.write("pkg/calc.py", "import time\ntime.sleep(0 if __import__('sys').argv[1:] == ['tests.test_mul', '-q'] else 3)\n\n\n"
+                 + self.calc())
+        out = sb.ok("check")
+        self.assertIn("note: regression T1 took longer than 1s this time, so it waits for `done`", out)
+        self.assertNotIn("regression T1", sb.ok("check"))  # known to be slow now
+
 class TestFailedVerify(unittest.TestCase):
     def calc(self, k=0):
         return "def add(a, b):\n    return a + b + %d\n\n\ndef mul(a, b):\n    return a * b\n" % k
@@ -1220,6 +1310,7 @@ class TestFailedVerify(unittest.TestCase):
         sb.git("add", "-A")
         sb.git("commit", "-q", "-m", "add")
         sb.init()
+        sb.ok("config", "set", "check_budget", "0")  # else `check` sees it first (TestEarlyRegressions)
         sb.ok("task", "add", "add works", "--verify", "%s tests.test_add -q" % UT, "--scope", "pkg/calc.py")
         sb.ok("task", "add", "mul", "--verify", "%s tests.test_mul -q" % UT, "--scope", "pkg/calc.py")
         for c in (("task", "start"), ("check",), ("lock",), ("verify",), ("done", "-m", "T1")):
@@ -1238,7 +1329,7 @@ class TestFailedVerify(unittest.TestCase):
         sb = Sandbox(self)
         out = self._regressed(sb)
         self.assertIn("REGRESSION: your change broke T1's check", out)
-        self.assertIn("it also reruns what failed the last verify (regression T1)", out)
+        self.assertIn("it also reruns what failed (regression T1)", out)
         for k in (2, 3, 4):
             sb.write("pkg/calc.py", self.calc(k))
             rc, out = sb.sci("check")
@@ -1260,6 +1351,7 @@ class TestFailedVerify(unittest.TestCase):
         sb.git("add", "-A")
         sb.git("commit", "-q", "-m", "add")
         sb.init()
+        sb.ok("config", "set", "check_budget", "0")
         sb.ok("task", "add", "add works", "--verify", "%s tests.test_add -q" % UT, "--scope", "pkg/calc.py")
         out_cmd = ("%s -c \"import pkg.calc as c; c.add(0, 0) == 0 and hasattr(c, 'mul') and "
                    "open('out.json', 'w').write('2')\"" % PYQ)
@@ -3398,6 +3490,7 @@ class TestVerifyCost(unittest.TestCase):
     def test_very_slow_checks_wait_a_few_tasks_and_run_in_the_end(self):
         sb = Sandbox(self)
         sb.init(test_cmd="true")
+        sb.ok("config", "set", "check_budget", "0")  # these checks only claim to be slow
         slow = self.finished(sb, "other/sim.py", "echo sim", est=5000.0)
         near = self.finished(sb, "pkg/core.py", "echo near", est=4000.0)
         for k in range(1, 6):
