@@ -2130,6 +2130,50 @@ class TestUnits(unittest.TestCase):
         self.assertEqual(sci.failure_count(["=== 2 failed, 9 passed, 1 error in 0.3s ==="]), 3)
         self.assertIsNone(sci.failure_count(["all good"]))
 
+    def test_a_runner_that_gives_up_says_so(self):
+        """A setting in a config file can stop a suite early; the command does not show it, but the output does."""
+        def said(*lines):
+            return sci.gave_up(types.SimpleNamespace(lines=list(lines)))
+        self.assertEqual(said("!!!!!! stopping after 1 failures !!!!!!", "!!!!!! Interrupted: 1 error during collection !!!!!!"),
+                         "stopping after 1 failures; Interrupted: 1 error during collection")
+        self.assertEqual(said("Test Suites: 1 failed, 1 passed, 2 of 4 total"), "2 of 4 test files")
+        self.assertEqual(said(" Test Files  1 failed (4)"), "1 of 4 test files")
+        self.assertEqual(said("Test Suites: 2 failed, 1 skipped, 2 passed, 4 of 5 total", "Test Suites: 1 passed, 1 total",
+                              " Test Files  2 failed | 1 passed | 2 skipped (5)", "!!! Interrupted !!!", "!!! careful !!!"), "")
+        for cmd, how, variant in [
+                ("pytest -q", "stopping after 1 failures", "pytest -q --maxfail=0"),
+                ("pytest -x -q", "stopping after 1 failures; Interrupted: 2 errors during collection",
+                 "pytest -q --continue-on-collection-errors"),
+                ("cd api && pytest", "Interrupted: 1 error during collection", "cd api && pytest --continue-on-collection-errors"),
+                ("make test", "stopping after 1 failures", "PYTEST_ADDOPTS=--maxfail=0 make test"),
+                ("make test", "2 of 4 test files", None), ("./all.sh | tee log", "stopping after 1 failures", None),
+                ("npx jest", "2 of 4 test files", "npx jest --bail=0")]:
+            self.assertEqual(sci.no_stop_variant(cmd, how), variant, cmd)
+        for cmd in ("pytest -q --maxfail=0", "pytest --continue-on-collection-errors"):
+            self.assertFalse(sci.stops_early(cmd) or sci.parse_test_cmd(cmd)["unknown"], cmd)
+
+    def test_javascript_suites_that_stop_early_by_their_script_or_config(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(sci._ROOT.__setitem__, slice(None), list(sci._ROOT))
+        sci._ROOT[:] = [d]
+        for script, cmd, variant in [
+                ("jest --bail --ci", "npm test", "npx jest --ci"), ("vitest run --bail 1", "yarn test", "npx vitest run"),
+                ("mocha -b", "npm test -- --exit", "npx mocha --exit"), ("TZ=UTC jest --bail", "npm test", "TZ=UTC npx jest"),
+                ("jest --ci", "npm test", None), ("jest --bail", "npm test -- --bail=0", None)]:
+            Path(d, "package.json").write_text(json.dumps({"scripts": {"test": script}}), encoding="utf-8")
+            self.assertEqual((sci.stops_early(cmd), sci.no_stop_variant(cmd)), (variant is not None, variant), script)
+        Path(d, "package.json").write_text('{"mocha": {"bail": true}}', encoding="utf-8")
+        self.assertEqual(sci.no_stop_variant("npx mocha"), "npx mocha --no-bail")  # its output would not show it
+        self.assertFalse(sci.stops_early("npx mocha --no-bail"))
+
+    def test_failing_tests_of_mocha(self):
+        self.assertEqual(sci.extract_failures([
+            "  cart", "    totals", "      1) adds up", "", "  1 passing (2ms)", "  3 failing", "", "  1) t1:", "",
+            "      AssertionError [ERR_ASSERTION]: 1 == 2", "  2) cart:", "       totals", "         is empty: 0:", "",
+            "      at Context.<anonymous> (t2.js:5:33)", "", "  3) hooks", '       "before all" hook for "never runs":',
+            "     Error: no db"]), ["t1", "cart: > totals > is empty: 0", 'hooks > "before all" hook for "never runs"'])
+
     def test_suites_that_stop_at_the_first_failure(self):
         for cmd, stops, variant in [
                 ("python3 -m pytest -x -q tests", True, "python3 -m pytest -q tests"),
@@ -2616,10 +2660,53 @@ class TestSnapshot(unittest.TestCase):
 
 
 PYTEST_PY = os.environ.get("SCI_TEST_PYTEST_PY")
+# What sci needs of pytest where it is not installed: the names of failing tests, and that it runs none when it cannot load
+# a file.
+STAND_IN_PYTEST = '''\
+import importlib.util, pathlib, sys
+loaded, broken, failed, passed = [], [], [], 0
+for f in sorted(pathlib.Path("tests").glob("test_*.py")):
+    spec = importlib.util.spec_from_file_location(f.stem, str(f))
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+        loaded.append((f.as_posix(), module))
+    except ImportError:
+        broken.append(f.as_posix())
+stop = broken and "--continue-on-collection-errors" not in sys.argv
+for f, module in [] if stop else loaded:
+    for name in [n for n in dir(module) if n.startswith("test_")]:
+        try:
+            getattr(module, name)()
+            passed += 1
+        except AssertionError:
+            failed.append("%s::%s" % (f, name))
+for x in failed:
+    print("FAILED %s - assert" % x)
+for x in broken:
+    print("ERROR %s" % x)
+if stop:
+    print("!!!!!!!!!!!!!!!!!!!! Interrupted: %d error during collection !!!!!!!!!!!!!!!!!!!!" % len(broken))
+print("%d failed, %d passed, %d error in 0.01s" % (len(failed), passed, len(broken)))
+sys.exit(2 if stop else 1 if broken or failed else 0)
+'''
 
 
 @unittest.skipUnless(PYTEST_PY, "set SCI_TEST_PYTEST_PY to a python with pytest to run these")
 class TestRealPytest(unittest.TestCase):
+    def test_what_it_prints_when_it_gives_up(self):
+        sb = Sandbox(self)
+        for name, text in (("tests/test_a.py", "def test_a():\n    assert 0\n"), ("tests/test_b.py", "def test_b():\n    assert 0\n")):
+            sb.write(name, text)
+
+        def said(*opts):
+            p = subprocess.run([PYTEST_PY, "-m", "pytest", "-q", "tests"] + list(opts), cwd=str(sb.root), stdout=subprocess.PIPE,
+                               universal_newlines=True)
+            return sci.gave_up(types.SimpleNamespace(lines=p.stdout.splitlines()))
+        self.assertEqual((said(), said("-x")), ("", "stopping after 1 failures"))
+        sb.write("tests/test_c.py", "import a_library_nobody_has\n")
+        self.assertEqual((said(), said("--continue-on-collection-errors")), ("Interrupted: 1 error during collection", ""))
+
     def test_baseline_and_new_failures_with_pytest(self):
         sb = Sandbox(self)
         sb.write("tests/test_a.py", "def test_good():\n    assert 1 == 1\n\ndef test_bad():\n    assert 1 == 2\n")
@@ -2743,6 +2830,35 @@ class TestVerdicts(unittest.TestCase):
         rc, out = sb.sci("verify")
         self.assertEqual(rc, 1, out)
         self.assertIn("was killed (exit 139)", out)
+
+    def test_a_test_file_that_cannot_be_loaded_does_not_blind_the_suite(self):
+        """pytest then runs no test at all. sci took that for the known failure and committed whatever came."""
+        sb = Sandbox(self)
+        sb.write("pytest.py", STAND_IN_PYTEST)
+        sb.write("tests/test_gpu.py", "import a_library_nobody_has\n")
+        sb.write("tests/test_one.py", "from pkg.one import one\n\n\ndef test_one():\n    assert one() == 1\n")
+        sb.write("pkg/one.py", "def one():\n    return 1\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "one")
+        suite = "%s -m pytest -q" % PYQ
+        sb.init(test_cmd=suite)
+        out = sb.ok("baseline")
+        self.assertIn("Pytest could not load a test file and then ran no test at all. Running every test: %s "
+                      "--continue-on-collection-errors" % suite, out)
+        self.assertEqual(sb.state()["baseline"]["failures"], ["tests/test_gpu.py"])
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", "pkg/one.py")
+        sb.ok("task", "start")
+        sb.write("pkg/one.py", "def one():\n    return 2\n")
+        rc, out = sb.sci("done")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEW FAILURES (not in baseline): tests/test_one.py::test_one", out)
+        sb.ok("config", "set", "regress_cmd", suite)  # as an older sci left it
+        rc, out = sb.sci("done")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ran no test at all. So sci ran every test: ", out)
+        self.assertIn("NEW FAILURES (not in baseline): tests/test_one.py::test_one\nThe baseline never saw these tests", out)
+        sb.write("pkg/one.py", "def one():\n    return 2 - 1\n")
+        self.assertIn("PASS regression suite: only the 1 known pre-existing failures", sb.ok("done"))
 
     def test_baseline_of_a_fail_fast_suite_runs_every_test(self):
         sb = Sandbox(self)

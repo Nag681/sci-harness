@@ -47,6 +47,11 @@ were reproduced on 3.4.2 first, and each has a test.
 - A check that ran no test passed, for example `cargo test` with a name that matches nothing. So did one whose failing
   tests were hidden by `| tail`, `|| true` or a later command. And a runner that finds no test and exits with an error
   counted as a failed fix. The first two now fail and say why; the last is no strike.
+- **A suite that gives up at a known failure hid every new one.** pytest runs no test at all when it cannot load one of
+  the files (a library is missing), and a setting in a config file or npm script can stop pytest, jest, vitest or mocha
+  at the first failure. When that failure was in the baseline, `verify` passed whatever else was broken. sci now sees
+  that the runner gave up and runs every test, also with a baseline that an older version recorded.
+- The failing tests of mocha are read by name. Before, one known failure kept every task from passing.
 - Rust: tests in a new file that no `mod` line declares never run, and nothing said so.
 - After `task block`, the half-written test failed the suite of every other task. When the task went on, its lock was
   gone, and its commit held only what had changed since.

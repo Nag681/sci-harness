@@ -1144,6 +1144,7 @@ class Run(object):
         self.lines = lines
         self.ran = tests_ran(lines, cmd)
         self.empty = False  # a task's check during which no test ran, whatever its exit code (set by run_cmd)
+        self.note = ""      # what to say before its result (set by run_suite)
         self.hidden = 0     # failed tests its output reports although it exited 0 (set by run_cmd)
         self.failing = extract_failures(lines)
         self.summary = extract_summary(lines)
@@ -1171,17 +1172,29 @@ NODE_FAIL_RE = re.compile(r"^✖ (.+?)(?: \([\d.]+m?s\))?\s*$")       # "✖ nam
 TAP_DIRECTIVE_RE = re.compile(r"#\s*(?:SKIP|TODO)\b", re.I)
 
 
+MOCHA_LIST_RE = re.compile(r"^\s+\d+ failing$")
+MOCHA_FAIL_RE = re.compile(r"^ +\d+\) (\S.*)$")
+
+
 def extract_failures(lines):
     """Ids of the failing tests in a runner's output. Jest and `node --test` name a failing test on a line after its
-    file, so their ids are `file › test` and `file > test`; a file alone (a suite that did not run) is an id too."""
+    file, so their ids are `file › test` and `file > test`; a file alone (a suite that did not run) is an id too. Mocha
+    lists them at its end without a file, each `describe` title on a line of its own, two spaces deeper."""
     seen, out = set(), []
-    jest_file = node_file = None
+    jest_file = node_file = mocha = None  # mocha: the title read so far, once its list has begun
 
     def add(fid):
         if fid and fid not in seen:
             seen.add(fid)
             out.append(fid)
-    for ln in lines:
+    for ln in list(lines) + [""]:
+        if mocha is not None:
+            m, deeper = MOCHA_FAIL_RE.match(ln), re.match(r"^ {%d}(\S.*)$" % (5 + 2 * len(mocha)), ln) if mocha else None
+            if not deeper and mocha:
+                add(" > ".join(mocha).rstrip(":"))
+            mocha = mocha + [deeper.group(1)] if deeper else [m.group(1)] if m else []
+        elif MOCHA_LIST_RE.match(ln):
+            mocha = []
         m = JEST_FILE_RE.match(ln)
         if m:
             jest_file = m.group(2) if m.group(1) == "FAIL" else None
@@ -2683,7 +2696,7 @@ def keep_ran(d, new):
 PY_PROG_RE = re.compile(r"(?:^|/)(?:python[\d.]*|pypy[\d.]*|py)(?:\.exe)?$", re.I)
 PYTEST_FLAGS = frozenset("-q -qq -qqq -v -vv -vvv -s -l --showlocals --verbose --quiet --no-header --no-summary "
                          "--disable-warnings --disable-pytest-warnings --strict-markers --strict --ff --failed-first "
-                         "--nf --new-first".split())
+                         "--nf --new-first --maxfail=0 --continue-on-collection-errors".split())
 PYTEST_VALUED = frozenset("--tb --color --durations --durations-min --capture -n --numprocesses --dist "
                           "--maxprocesses".split())
 PYTEST_NARROWING = frozenset("-x --exitfirst --sw --stepwise --lf --last-failed -k -m --deselect --ignore "
@@ -6213,7 +6226,10 @@ def crashed(rc):
     return rc < 0 or 128 < rc < 160 or rc > 255
 
 
-STOP_RUNNERS = {"jest": {"--bail", "-b"}, "vitest": {"--bail"}, "mocha": {"--bail", "-b"}, "rspec": {"--fail-fast"},
+# The options that make a JavaScript runner go on after a failure, whatever its npm script or its config file says.
+JS_GO_ON = {"jest": "--bail=0", "vitest": "--bail=0", "mocha": "--no-bail"}
+JS_BAIL_RE = re.compile(r"(?:-b|--(?:no-)?bail(?:=.*)?)\Z")
+STOP_RUNNERS = {"rspec": {"--fail-fast"},
                 "go": {"-failfast", "-failfast=true"}, "ctest": {"--stop-on-failure"}, "phpunit": {"--stop-on-failure",
                 "--stop-on-error", "--stop-on-defect"}}
 
@@ -6227,6 +6243,31 @@ def _runner_word(words):
     return (w[0].rsplit("/", 1)[-1].lower(), w[1:]) if w else (None, [])
 
 
+def js_command(cmd, folder="."):
+    """(jest, vitest or mocha, its arguments, the environment it gets from its npm script) when `cmd` starts one of them,
+    also through `npm test`; else (None, [], "")."""
+    s = simple_cmd(cmd)
+    s = script_cmd(s._replace(dir=folder)) if s else None
+    prog, rest = _runner_word(s.words if s else [])
+    if prog not in JS_GO_ON:
+        return None, [], ""
+    args = []
+    for a in rest:
+        if a.isdigit() and args[-1:] in (["--bail"], ["-b"]):
+            args[-1] = "--bail=" + a
+        else:
+            args.append(a)
+    return prog, args, "".join("%s=%s " % (k, shlex.quote(v)) for k, v in s.env)
+
+
+def mocha_bails(folder):
+    """Whether mocha's config file makes it stop at the first failure: its output does not say that it did."""
+    root = Path(_ROOT[0]) / folder if _ROOT else None
+    return any(re.search(r"\bbail[\"']?\s*:\s*true\b", read_text(root / name) or "") for name in (
+        "package.json", ".mocharc.json", ".mocharc.jsonc", ".mocharc.yml", ".mocharc.yaml", ".mocharc.js",
+        ".mocharc.cjs")) if root else False
+
+
 def stops_early(cmd):
     """Whether suite `cmd` stops at its first failing test, file or target, so tests after a known failure never
     run and a new failure among them would go unseen."""
@@ -6234,6 +6275,10 @@ def stops_early(cmd):
     spec = parse_test_cmd(cmd)
     if spec:
         return spec["stop"]
+    js, rest, _ = js_command(cmd, folder)
+    if js:
+        bail = [a for a in rest if JS_BAIL_RE.match(a)][-1:]  # the last one counts
+        return bail[0] not in ("--no-bail", "--bail=0", "--bail=false") if bail else js == "mocha" and mocha_bails(folder)
     words = cmd_words(cmd) or []
     prog, rest = _runner_word(words)
     if prog == "cargo" and rest[:1] in (["test"], ["nextest"]):
@@ -6267,14 +6312,57 @@ def cargo_virtual_workspace(root=None, folder="."):
     return bool(re.search(r"^\s*\[workspace\]", text, re.M)) and not re.search(r"^\s*\[package\]", text, re.M)
 
 
-def no_stop_variant(cmd):
-    """`cmd` changed to run every test after a failure, or None when sci cannot build that."""
-    if not stops_early(cmd):
+# What pytest prints when it gives up: an option in its config file can make it stop, and unless told to go on it runs no
+# test at all once it cannot load one of the test files. jest and vitest only count the files that they did not get to.
+PYTEST_GAVE_UP_RE = re.compile(r"^!{3,} (Interrupted: .+|stopping after \d+ failures?|KeyboardInterrupt|"
+                               r"_pytest\.outcomes\.Exit: .+) !{3,}$")
+JS_FILES_RE = re.compile(r"^Test (?:Suites: (?P<jest>.*?)(?P<ran>\d+) of (?P<all>\d+) total|Files\s+(?P<vitest>.+) \((?P<of>\d+)\))$")
+
+
+def gave_up(r):
+    """How the test runner itself says that it ended before all tests ran, or ""."""
+    said = []
+    for ln in r.lines:
+        m = PYTEST_GAVE_UP_RE.match(ln.strip())
+        if m:
+            said.append(m.group(1))
+        m = JS_FILES_RE.match(ln.strip())
+        if m:
+            total = int(m.group("all") or m.group("of"))
+            ran = int(m.group("ran")) + sum(map(int, re.findall(r"(\d+) skipped", m.group("jest")))) if m.group("ran") else (
+                sum(map(int, re.findall(r"\d+", m.group("vitest")))))
+            if ran < total:
+                said.append("%d of %d test files" % (ran, total))
+    return "; ".join(said)
+
+
+def left_out_tests(r):
+    """Why the failing suite run `r` did not run all tests, so that a new failure among them is not seen, or None."""
+    said = gave_up(r)
+    if "during collection" in said:
+        return "pytest could not load a test file and then ran no test at all"
+    if stops_early(r.cmd):
+        return "the suite stops at its first failure, so the tests after it never ran"
+    return "the test runner gave up early (%s), so the other tests never ran" % said if said else None
+
+
+def no_stop_variant(cmd, said=""):
+    """`cmd` changed to run every test after a failure, or None when sci cannot build that. `said`: how its runner said
+    that it gave up (gave_up), for what `cmd` alone does not show."""
+    if not stops_early(cmd) and not said:
         return None
-    prefix, core, _ = cmd_core(cmd)
+    prefix, core, folder = cmd_core(cmd)
+    js, rest, env = js_command(core, folder)
+    if js:
+        words = cmd_words(core)
+        at = next((i for i, w in enumerate(words) if w.rsplit("/", 1)[-1] == js), None)
+        res = prefix + env + join_words((["npx", js] if at is None else words[:at + 1]) + [a for a in rest if not JS_BAIL_RE.match(a)])
+        return res + " " + JS_GO_ON[js] if said or stops_early(res) else res
     if prefix:
-        res = no_stop_variant(core)
+        res = no_stop_variant(core, said)
         return prefix + res if res else None
+    extra = [o for o, sign in (("--maxfail=0", "stopping after"), ("--continue-on-collection-errors", "during collection"))
+             if sign in said]
     words = cmd_words(cmd) or []
     spec = parse_test_cmd(cmd)
     out, skip = [], False
@@ -6290,6 +6378,9 @@ def no_stop_variant(cmd):
                 skip = True
                 continue
             out.append(w)
+        out += [o for o in extra if o not in out and not (o == "--maxfail=0" and spec["stop"])]
+    elif said:  # the runner is inside: make test, tox, a script
+        return "PYTEST_ADDOPTS=%s %s" % (shlex.quote(" ".join(extra)), cmd.strip()) if words and extra else None
     else:
         prog, rest = _runner_word(words)
         if prog == "cargo" and rest[:1] in (["test"], ["nextest"]):
@@ -6313,8 +6404,8 @@ def suite_doubts(st, r):
     why = []
     if crashed(r.rc):
         why.append("the suite was killed (exit %d), so the tests after that point never ran" % r.rc)
-    if stops_early(r.cmd):
-        why.append("the suite stops at its first failure, so the tests after a known failure never ran")
+    if left_out_tests(r):
+        why.append(left_out_tests(r))
     n0, n = b.get("failed_n"), failure_count(r.lines)
     if b.get("summary") and not r.summary:
         why.append("the suite ended without its summary line (it aborted or crashed)")
@@ -6331,31 +6422,50 @@ def gate_sig(st, cfg):
                                    sorted((st.get("baseline") or {}).get("failures") or [])]))[:16]
 
 
+def run_suite(store, cmd, kind, tid, timeout):
+    """Run the regression suite. When it stops early and names only known failures, the tests after them never ran, so it
+    runs once more in the variant that runs them all."""
+    r = run_cmd(store, cmd, kind, tid, timeout)
+    known = set((store.st.get("baseline") or {}).get("failures") or [])
+    why = left_out_tests(r) if not r.ok and not r.timed_out and r.failing and known.issuperset(r.failing) else None
+    variant = no_stop_variant(cmd, gave_up(r)) if why else None
+    if variant:
+        full = run_cmd(store, variant, kind, tid, timeout)
+        full.secs += r.secs
+        if full.ok or full.failing or full.timed_out:  # else the variant itself does not work
+            full.note = "note: it failed as in the baseline, but %s. So sci ran every test: %s" % (why, variant)
+            return full
+    return r
+
+
 def judge_suite(store, r, covered):
     """(ok, lines) for a regression-suite run: known baseline failures pass, new ones fail and are traced back to
     the earlier task whose tests they are."""
     repo, st, cfg = store.repo, store.st, store.cfg
+    said = [r.note] if r.note else []
     if r.ok:
-        return True, report_run(repo, cfg, r, "regression suite", quiet_pass=True)[:1]
+        return True, said + report_run(repo, cfg, r, "regression suite", quiet_pass=True)[:1]
     known = set((st.get("baseline") or {}).get("failures") or [])
     new = [f for f in r.failing if f not in known]
     doubts = suite_doubts(st, r) if r.failing and not new and st.get("baseline") and not r.timed_out else []
     if r.failing and not new and st.get("baseline") and not r.timed_out and not doubts:
-        return True, ["PASS regression suite: only the %d known pre-existing failures (baseline) | log %s"
-                      % (len(r.failing), repo.rel(r.log))]
-    lines = report_run(repo, cfg, r, "regression suite")
+        return True, said + ["PASS regression suite: only the %d known pre-existing failures (baseline) | log %s"
+                             % (len(r.failing), repo.rel(r.log))]
+    lines = said + report_run(repo, cfg, r, "regression suite")
     if doubts:
         lines.append("NOT ONLY KNOWN FAILURES: the failing tests it names are all in the baseline, but %s."
                      % "; and ".join(doubts))
-        variant = no_stop_variant(r.cmd) if stops_early(r.cmd) else None
-        if variant:
-            lines.append("Make the suite run every test: .sci/sci config set regress_cmd \"%s\", then record the "
-                         "baseline again between tasks (.sci/sci baseline)." % variant)
+        if left_out_tests(r):
+            lines.append("Set a suite command that runs every test, whatever fails (pytest: --maxfail=0 "
+                         "--continue-on-collection-errors; jest, vitest: --bail=0): .sci/sci config set regress_cmd \"<command>\"")
         else:
             lines.append("Read the log (.sci/sci out %d --grep \"FAIL|Error|panicked\") and fix what your change "
                          "broke." % r.n)
     elif new:
         lines.append("NEW FAILURES (not in baseline): " + ", ".join(new[:12]))
+        if said:
+            lines.append("The baseline never saw these tests, because the suite stopped early then, too. One can be older "
+                         "than this task: look at it before you change code for it.")
         for tid, fails in blame_tasks(covered, new):
             lines.append("REGRESSION: your change broke %s's tests (%s). Fix the code. Change %s's tests only if "
                          "they must follow an intended change of this task (`.sci/sci unlock <file> --reason "
@@ -6397,7 +6507,8 @@ def run_pending(store, p, tid):
     `whole` is True when a narrowed rerun failed without naming a test, so only the whole suite can tell."""
     if p["kind"] == "golden":
         return golden_check_one(store, p["name"]) + (False,)
-    r = run_cmd(store, p["cmd"], "check", tid, int(store.cfg["verify_timeout"]))
+    run = run_suite if p["kind"] == "suite" and not p["narrow"] else run_cmd
+    r = run(store, p["cmd"], "check", tid, int(store.cfg["verify_timeout"]))
     if p["narrow"] and not r.ok and not r.failing:
         return False, report_run(store.repo, store.cfg, r, p["label"] + " (only the tests that failed)") + [
             "The rerun of just the failing tests failed without naming a test, so `.sci/sci check` reruns the "
@@ -6432,7 +6543,8 @@ def run_step(store, s, tid, timeout):
     if s["kind"] == "golden":
         ok, lines, last, secs = golden_check_one(store, s["name"], timeout=timeout)
         return ok, lines, secs, None, last
-    r = run_cmd(store, s["cmd"], "regress" if s["kind"] == "suite" else "verify", tid, timeout)
+    r = run_suite(store, s["cmd"], "regress", tid, timeout) if s["kind"] == "suite" else run_cmd(
+        store, s["cmd"], "verify", tid, timeout)
     ok = r.ok
     if s["kind"] == "suite":
         ok, lines = judge_suite(store, r, s["covers"])
@@ -7593,16 +7705,17 @@ def cmd_baseline(args):
                "Record it between tasks, or pass --force if the active task has no changes yet.")
     job_step("baseline", 1, 1, (st.get("durations") or {}).get("baseline:" + cmd))
     r = run_cmd(store, cmd, "baseline", None, int(cfg["verify_timeout"]))
-    switched = None
-    if not r.ok and stops_early(cmd):
-        # Tests after the first failure never ran, so this baseline cannot tell known failures from new ones.
-        variant = no_stop_variant(cmd)
+    switched, why = None, None if r.ok else left_out_tests(r)
+    if why:
+        # Tests that never ran cannot be told from known failures later.
+        variant = no_stop_variant(cmd, gave_up(r))
         if variant:
-            print("The suite stops at its first failure, so the tests after it never ran. Running every test: %s"
-                  % variant, flush=True)
+            print("%s. Running every test: %s" % (why[0].upper() + why[1:], variant), flush=True)
             job_step("baseline (every test)", 1, 1, (st.get("durations") or {}).get("baseline:" + variant))
-            switched, cmd = cmd, variant
-            r = run_cmd(store, cmd, "baseline", None, int(cfg["verify_timeout"]))
+            full = run_cmd(store, variant, "baseline", None, int(cfg["verify_timeout"]))
+            if full.ok or full.failing or not r.failing:  # else the variant itself does not work
+                switched, cmd, r = cmd, variant, full
+                why = None if r.ok else left_out_tests(r)
     with state_lock(repo):
         st, cfg = store.load()
         note_result(st, "baseline:" + cmd, None, r.ok, r.secs)
@@ -7631,10 +7744,9 @@ def cmd_baseline(args):
     else:
         print("WARNING: the suite failed (exit %d) but no failing test names could be parsed. verify will treat ANY "
               "failure of this suite as a regression. Ask the human whether the suite is expected to pass." % r.rc)
-    if not r.ok and stops_early(cmd):
-        print("WARNING: this suite stops at its first failure, so tests after a known failure never run and verify "
-              "cannot pass while any known failure remains. Use a command that runs every test: "
-              ".sci/sci baseline --cmd \"<suite without the stop option>\"")
+    if why:
+        print("WARNING: %s, and verify cannot pass while a known failure remains. Use a command that runs every test: "
+              ".sci/sci baseline --cmd \"<suite without the stop option>\"" % why)
     if switched:
         print("Recorded with `%s` instead of `%s`, so every test ran." % (cmd, switched))
     if enrolled:

@@ -59,8 +59,9 @@ rediscovering the same facts after every compaction.
   (`tests/heat/test_stepper.py::test_cfl`), a keyword (`-k cfl`) or a marker.
 - Record known failures once with `.sci/sci baseline`. From then on `verify` reruns that suite and
   fails only on new failures. A suite that stops at its first failure (`-x`, `--bail`, plain
-  `cargo test`) would hide new failures behind known ones, so `baseline` records it with the option that
-  runs every test (`--no-fail-fast` for cargo).
+  `cargo test`) would hide new failures behind known ones, and so would pytest when it cannot load a test file.
+  `baseline` records such a suite with the option that runs every test (`--no-fail-fast` for cargo,
+  `--continue-on-collection-errors` for pytest), and `verify` runs every test when the runner says that it gave up.
 - Slow suites: enroll the relevant subset instead, `.sci/sci baseline --cmd "pytest -q tests/heat"`,
   and leave the full suite to the human or CI.
 - A project that had no tests at `init` has no suite in `verify`. Once it has some, set one:
