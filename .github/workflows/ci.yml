@@ -31,12 +31,12 @@ jobs:
         id: py
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install --quiet pytest
+      - run: python -m pip install --quiet pytest pytest-xdist
       - name: Unit tests (sci, hooks, install.py, install.sh, install.ps1)
         env:
           SCI_TEST_PYTEST_PY: ${{ steps.py.outputs.python-path }}
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests -v
+        run: python -m pytest -q -n auto --durations=10 tests  # one after the other they take 24 minutes on Windows
 
   lint:
     runs-on: ubuntu-latest

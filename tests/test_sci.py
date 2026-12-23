@@ -38,6 +38,14 @@ def shq(path):
     return shlex.quote(str(path).replace("\\", "/") if WINDOWS else str(path))
 
 
+def rmtree(path):
+    """shutil.rmtree that also deletes what git made read-only, which Windows refuses."""
+    def again(func, p, _):
+        os.chmod(p, 0o700)
+        func(p)
+    shutil.rmtree(str(path), **{"onexc" if sys.version_info >= (3, 12) else "onerror": again})
+
+
 PYQ = shq(PY)
 UT = "%s -m unittest" % PYQ
 
@@ -3231,6 +3239,7 @@ class TestUndo(unittest.TestCase):
 
     def test_the_saved_version_applies_whatever_the_bytes(self):
         sb = self.begin("data")
+        sb.write(".gitattributes", "*.csv -text\n")  # Git for Windows would rewrite the line endings
         p = sb.write("data/latin.csv", "")
         p.write_bytes(b"caf\xe9;1\r\n")
         sb.git("add", "-A")
@@ -3509,13 +3518,16 @@ class TestForgiving(unittest.TestCase):
 class TestDisk(unittest.TestCase):
     """Temporary files fill the disk while nobody looks, because git ignores them; then everything fails like a bug."""
 
+    def data(self, path, size):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path), "wb") as f:
+            f.write(os.urandom(size))
+            f.flush()
+            os.fsync(f.fileno())  # some file systems count a file's blocks only then
+
     def fill(self, sb, name, mb, days=0):
         p = sb.root / ".sci" / "scratch" / name / "out.bin"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(str(p), "wb") as f:
-            f.write(os.urandom(int(mb * 1e6)))
-            f.flush()
-            os.fsync(f.fileno())
+        self.data(p, int(mb * 1e6))
         t = time.time() - days * 86400 - 60
         os.utime(str(p), (t, t))
 
@@ -3562,9 +3574,8 @@ class TestDisk(unittest.TestCase):
     def test_sizes_count_a_file_with_two_names_once_and_follow_no_link(self):
         with tempfile.TemporaryDirectory() as d:
             deep = Path(d, "a", "deep")
-            deep.mkdir(parents=True)
+            self.data(deep / "x.bin", 300000)
             Path(d, "b").mkdir()
-            (deep / "x.bin").write_bytes(os.urandom(300000))
             if not WINDOWS:
                 os.link(str(deep / "x.bin"), str(Path(d, "b", "x.bin")))
                 os.symlink(str(deep), str(Path(d, "b", "link")))
@@ -3918,7 +3929,7 @@ class TestForeignFolder(unittest.TestCase):
         src.git("add", "-A", "-f")
         src.git("commit", "-q", "-m", "ships its own .sci")
         sb = Sandbox(self)
-        shutil.rmtree(str(sb.root))
+        rmtree(sb.root)
         subprocess.run(["git", "clone", "-q", src.tmp, sb.tmp], check=True)
         sb.git("config", "user.email", "t@example.com")
         sb.git("config", "user.name", "tester")
@@ -3963,7 +3974,7 @@ class TestForeignFolder(unittest.TestCase):
     def test_adopt_keeps_a_plan_the_human_vouches_for(self):
         sb = Sandbox(self)
         sb.init(objective="Port the parser")
-        shutil.rmtree(str(sb.root / ".git"))
+        rmtree(sb.root / ".git")
         for c in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["add", "-A"],
                   ["commit", "-q", "-m", "again"]):
             sb.git(*c)
