@@ -304,6 +304,12 @@ class TestInstall(unittest.TestCase):
         h = Home(self)
         out = h.run("--hooks")
         self.assertNotIn("turned off", out)
+        self.assertIn("Codex skips new hooks until you trust them: start codex, type /hooks", out)
+        self.assertIn("skipped until you trust them", h.run("--status"))
+        h.p(".codex/config.toml").write_text("".join(
+            '[hooks.state."%s:%s:0:0"]\ntrusted_hash = "sha256:0"\n\n' % (h.p(".codex/hooks.json"), e)
+            for e in ("session_start", "user_prompt_submit", "pre_tool_use", "stop")), encoding="utf-8")
+        self.assertNotIn("skipped until", h.run("--status"))
         status = h.run("--status")
         self.assertRegex(status, r"Codex .* on \(4 handlers\)\n")
         h.p(".codex/config.toml").write_text('model = "x"\n\n[features]\nhooks = false\n')

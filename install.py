@@ -493,6 +493,16 @@ def codex_hooks_enabled():
     return not (sec and re.search(r"^\s*(?:codex_)?hooks\s*=\s*false\b", sec.group(1), re.M))
 
 
+def codex_trusted():
+    """How many hooks of its hooks.json the human has trusted in Codex, which skips all others (0.129 and newer). That
+    decision is theirs: the installer only says how to take it."""
+    try:
+        text = (CODEX_HOME / "config.toml").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    return len(re.findall(r"^\[hooks\.state\.[\"'][^\n]*hooks\.json:[^\n]*\][^\[]*?^\s*trusted_hash\s*=", text, re.M))
+
+
 # --------------------------------------------------------------------------- antigravity plugin
 
 def agy_plugin_dir():
@@ -605,6 +615,9 @@ def apply_hooks(plan, home_dir, agents, on):
             if on and not codex_hooks_enabled():
                 plan.say("  note: Codex hooks are turned off in %s ([features] hooks = false); set it to true"
                          % tilde(CODEX_HOME / "config.toml"))
+            elif on:
+                plan.say("  note: Codex skips new hooks until you trust them: start codex, type /hooks and trust the ones that "
+                         "run sci_hook.py")
         elif kind == "gemini":
             set_hooks(plan, GEMINI_SETTINGS, gemini_hooks(home_dir), "Gemini CLI", on)
         elif kind == "antigravity":
@@ -742,6 +755,8 @@ def cmd_status(args, prefix, home_dir):
         extra = ""
         if label == "Codex" and n and not codex_hooks_enabled():
             extra = "  (turned off: config.toml has [features] hooks = false)"
+        elif label == "Codex" and n > codex_trusted():
+            extra = "  (skipped until you trust them: type /hooks in codex)"
         print("  %-12s %-34s %s%s" % (label, tilde(path), ("on (%d handlers)" % n) if n else "off", extra))
     for kind, (label, path, _) in PLUGINS.items():
         print("  %-12s %-34s %s" % (label, tilde(path), "on (plugin)" if plugin_ours(kind) else "off"))

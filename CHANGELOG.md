@@ -34,6 +34,8 @@ were reproduced on 3.4.2 first, and each has a test.
   still locked and merged with what happened since, when the task goes on.
 - **`autopilot`** works in pi, OpenCode 2.x, Claude Code, Codex and Gemini CLI too: an agent that stops while tasks are
   open is told the next step. pi also tries again after a failed request. Off by default.
+- The hooks were checked live, with a stand-in model, in Claude Code 2.1.357, Codex 0.180.0, OpenCode 2.3.2 and pi
+  1.10.0. Those of Gemini CLI, Antigravity and OpenCode 1.x are checked with their documented input only.
 - New lines that say themselves that something is missing (`todo!()`, `// placeholder`) are named at `done`, at the end
   of the plan and in the report.
 - A running job says how long is left and what it printed last.
@@ -59,6 +61,8 @@ were reproduced on 3.4.2 first, and each has a test.
 - Copies of locked tests and reference outputs also live in the git directory, so they outlast a deleted `.sci/`.
 - The human's own notes and stray logs no longer block `done`, and stay out of the commit.
 - sci commands that ran at the same time reported each other's saves as edits by hand.
+- Codex 0.129 and newer skips hooks that the human has not trusted, without a word in `codex exec`. The installer,
+  `--status` and the guide now say how to trust them (`/hooks` in Codex).
 - The result of a command that asks a server (a URL in it) was reused as if only the code mattered.
 
 ### Changed

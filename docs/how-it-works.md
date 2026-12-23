@@ -266,7 +266,8 @@ The skill lives in `~/.local/share/agent-skills/sci`, and each agent gets a link
 Anything in the way that the installer did not put there is moved to `~/.local/share/agent-skills/backups/`,
 never deleted. Restart running agents after installing.
 
-¹ Current Codex runs hooks unless its `config.toml` has `[features] hooks = false`; older versions need `hooks = true` there.
+¹ Codex (0.129 and newer) skips a hook until you have trusted it: start `codex`, type `/hooks` and trust the ones that run
+`sci_hook.py`. They also stay off while its `config.toml` has `[features] hooks = false`; old versions need `hooks = true`.
 
 ² OpenCode has plugins and pi has extensions instead of hook commands. The file imports `scripts/opencode_plugin.mjs` or
 `scripts/pi_extension.mjs` from the installed skill. The plugin works with OpenCode 1.18.29 and newer, including 2.x.
