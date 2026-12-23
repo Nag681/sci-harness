@@ -3506,6 +3506,10 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             return "Run `.sci/sci check`: it also reruns what failed (%s)." % p["label"]
         return finish_text(t)
     nxt = next_eligible(st)
+    early = st.get("rebaseline")
+    if nxt and early and nxt["id"] != early["task"]:
+        return ("%s is not finished, but its test is in the commits already (%s), so the suite would fail on it in every other "
+                "task. Record that: `.sci/sci baseline`. Then `.sci/sci task start`." % (early["task"], few(early["files"], 3)))
     if nxt:
         return "Start the next task: `.sci/sci task start` (%s: %s)." % (nxt["id"], trunc(nxt["title"], 70))
     if all(x["status"] == "done" for x in tasks):
@@ -3525,7 +3529,8 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
     blocked = [x for x in tasks if x["status"] == "blocked"]
     if blocked:
         return "Remaining tasks are blocked. Ask the human: " + "; ".join(
-            "%s: %s" % (x["id"], trunc(x.get("block_reason", ""), 100)) for x in blocked[:3])
+            "%s: %s" % (x["id"], trunc(x.get("block_reason", ""), 100)) for x in blocked[:3]) + (
+            ". With the answer: `.sci/sci task unblock %s --answer \"<answer>\"`." % blocked[0]["id"])
     return "No eligible task (check dependencies): .sci/sci task list"
 
 
@@ -3708,7 +3713,7 @@ def render_handoff(st, cfg, asked=()):
             extra = " (commit %s)" % t["commit"][:8]
         if t["status"] == "blocked":
             extra = " BLOCKED: " + t.get("block_reason", "")
-        L.append("- %s %s %s%s" % (mark.get(t["status"], "[?]"), t["id"], t["title"], extra))
+        L.append("- %s %s %s%s" % (mark.get(t["status"], "[?]"), t["id"], t["title"], extra + aside_text(t)))
     t = active_task(st)
     if t:
         L += ["", "## Active task %s" % t["id"], "- Title: " + t["title"], "- Verify: `%s`" % t["verify"],
@@ -4824,7 +4829,7 @@ def cmd_resume(args):
             L.append("  ... (%d earlier tasks done)" % first)
     for x in shown:
         tag = "  <- ACTIVE" if x["status"] == "active" else (
-            "  BLOCKED: " + trunc(x.get("block_reason", ""), 70) if x["status"] == "blocked" else "")
+            "  BLOCKED: " + trunc(x.get("block_reason", ""), 70) if x["status"] == "blocked" else "") + aside_text(x)
         L.append("  %s %s %s%s" % (mark.get(x["status"], "[?]"), x["id"], trunc(x["title"], 80), tag))
     if t:
         L.append("ACTIVE %s: %s" % (t["id"], t["title"]))
@@ -4963,6 +4968,8 @@ def task_card(t):
         L.append("  locked: " + lock_desc(t))
     if t.get("block_reason") and t["status"] == "blocked":
         L.append("  blocked: " + t["block_reason"])
+    if aside_text(t):
+        L.append(" " + aside_text(t))
     if t.get("commit"):
         L.append("  commit: " + t["commit"])
     return L
@@ -4987,28 +4994,144 @@ def cmd_task_show(args):
     return 0
 
 
+# A task parked with a question keeps its unfinished work: `done` has to commit that too, and its locked test must not
+# change unnoticed. But the next task must not see it: a test written for the parked task fails until it is finished.
+# So the files are put aside when another task starts, and come back, merged with what happened since, when it resumes.
+
+def unfinished(store, t, now_tree):
+    """The uncommitted changes of a task that was started before: {path: its entry before the task, None if it did not
+    exist}. A file that somebody committed since then counts from the committed version."""
+    repo, head = store.repo, head_sha(store.repo)
+    now, old = tree_entries(repo, now_tree), tree_entries(repo, t["start_tree"])
+    top = tree_entries(repo, head) if head else {}
+    was = tree_entries(repo, t["start_head"]) if t.get("start_head") else {}
+    return {p: (top if top.get(p) != was.get(p) else old).get(p)
+            for _, p in tree_changes(repo, t["start_tree"], now_tree) if now.get(p) != top.get(p)}
+
+
+def committed_tests(store, t, now_tree):
+    """The tests of unfinished task `t` that are in the history already: committed by hand, not by `done`."""
+    repo, head = store.repo, head_sha(store.repo)
+    if not head or head == t.get("start_head"):
+        return []
+    top, was = tree_entries(repo, head), tree_entries(repo, t["start_head"]) if t.get("start_head") else {}
+    return [p for _, p in tree_changes(repo, t["start_tree"], now_tree) if top.get(p) and top.get(p) != was.get(p)
+            and (is_test(p, store.cfg) or p in (t.get("locked_regions") or {}))]
+
+
+def put_aside(store, t):
+    """Take the unfinished files of parked task `t` out of the working tree. Files outside its scope stay: they can be
+    the human's. Returns lines to print."""
+    repo = store.repo
+    tree = snapshot(repo, store.cfg)[0]
+    base = unfinished(store, t, tree)
+    mine = sorted(set(base) - set(not_of_task(store, t, sorted(base))))
+    t["parked"] = {"tree": tree, "base": base, "aside": mine}
+    if not mine:
+        return []
+    set_ref(repo, t["id"] + "/parked", tree, "sci %s parked" % t["id"])
+    store.save()  # first the record, then the files
+    write_files(repo, tree_with(repo, tree, {p: base[p] for p in mine}), [p for p in mine if base[p]],
+                [p for p in mine if not base[p]])
+    return ["  Put aside until %s starts again (its unfinished files): %s" % (t["id"], few(mine))]
+
+
+def bring_back(store, t, now_tree):
+    """Undo put_aside for task `t` on the files as they are now. Returns lines to print."""
+    repo, parked = store.repo, t["parked"]
+    now, kept = tree_entries(repo, now_tree), tree_entries(repo, parked["tree"])
+    write, gone, clash = [], [], []
+    for p in parked["aside"]:
+        cur, mine, base = (tuple(x[:2]) if x else None for x in (now.get(p), kept.get(p), parked["base"].get(p)))
+        if cur == mine:
+            continue
+        if cur == base:
+            (write if mine else gone).append(p)
+        elif not (cur and mine and base and cur[0] == mine[0] != "120000" and merge_file(repo, p, base[1], mine[1])):
+            clash.append(p)
+    write_files(repo, parked["tree"], write, gone)
+    lines = ["  Back from before the break: " + few(parked["aside"])] if parked["aside"] else []
+    for some, how in (([p for p in clash if kept.get(p)], "had changed there does not merge. See its version with `git show "
+                       "refs/sci/%s/parked:%s` and put the missing part back by hand."),
+                      ([p for p in clash if not kept.get(p)], "had done was to delete that. Still right? Then delete it again.")):
+        if some:
+            lines.append("  WARNING: %s changed meanwhile, and what %s %s" % (
+                few(some), t["id"], how % (t["id"], shlex.quote(some[0])) if "%" in how else how))
+    return lines
+
+
+def aside_text(t):
+    """Where the unfinished files of a parked task are, if they are not in the working tree."""
+    files = (t.get("parked") or {}).get("aside")
+    return " (its unfinished files are put aside; they come back when it starts again: %s)" % few(files) if files else ""
+
+
+def merge_file(repo, path, base, other):
+    """Merge into the file `path` what changed from blob `base` to blob `other`; False (file untouched) on a conflict."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        names = []
+        for i, sha in enumerate((base, other)):
+            names.append(os.path.join(d, str(i)))
+            with open(names[-1], "wb") as f:  # as a checkout would write it (line endings)
+                if subprocess.run(["git", "cat-file", "--filters", "--path=" + path, sha], cwd=str(repo.root), stdout=f,
+                                  stderr=subprocess.DEVNULL).returncode:
+                    return False
+        p = subprocess.run(["git", "merge-file", "-p", str(repo.root / path)] + names, cwd=str(repo.root),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if p.returncode:
+            return False
+        with open(str(repo.root / path), "wb") as f:
+            f.write(p.stdout)
+        return True
+
+
+def few(paths, n=6):
+    return ", ".join(paths[:n]) + (" and %d more" % (len(paths) - n) if len(paths) > n else "")
+
+
 def begin_task(store, t):
-    """Make `t` the active task on the files as they are now. Returns the lines to print."""
+    """Make `t` the active task on the files as they are now. A task that was parked goes on: what it changed before
+    still belongs to it, and what it locked stays locked. Returns the lines to print."""
     st, cfg, repo = store.st, store.cfg, store.repo
+    aside = []
+    for other in st["tasks"]:
+        if other is not t and other["status"] in ("blocked", "todo") and other.get("parked") == {}:
+            aside += put_aside(store, other)
+    resumed = t.get("start_tree") and (t.get("parked") is not None or t["status"] == "blocked")
     tree, _ = snapshot(repo, cfg)
+    untracked, dirty, base = untracked_list(repo, cfg), dirty_tracked(repo, cfg) if head_sha(repo) else [], {}
+    if resumed:
+        parked = t.get("parked") or {"tree": tree, "base": unfinished(store, t, tree), "aside": []}
+        now, kept = tree_entries(repo, tree), tree_entries(repo, parked["tree"])
+        # Changes that stayed in the working tree and are still there count from before the task.
+        base = {p: e for p, e in parked["base"].items() if p not in parked["aside"] and now.get(p) == kept.get(p)}
+        if parked["aside"]:
+            aside += bring_back(store, t, tree)
+        elif base:
+            aside.append("  Goes on with its changes from before the break: " + few(sorted(base)))
+        untracked = sorted(set(untracked) - (set(base) - set(t.get("preexisting_untracked") or [])))
+        dirty = sorted(set(dirty) - (set(base) - set(t.get("preexisting_dirty") or [])))
+        tree = tree_with(repo, tree, base)
     if t["status"] == "blocked":
         store.log("TASK_UNBLOCK", task=t["id"], msg="started")
+    if not resumed:
+        t.update({"was_locked": [], "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
+                  "ran": {}, "large_said": 0})
     t.update({"status": "active", "started": now_iso(), "start_tree": tree, "start_head": head_sha(repo),
-              "preexisting_untracked": untracked_list(repo, cfg), "strikes": 0, "stop": None, "stop_cycles": 0,
-              "resets": 0, "was_locked": [],
+              "preexisting_untracked": untracked, "strikes": 0, "stop": None, "stop_cycles": 0, "resets": 0,
               "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
-              "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
-              "pending": None, "ran": {}, "uncompiled": [], "large_said": 0, "left_out": []})
-    st["active"] = t["id"]
+              "pending": None, "uncompiled": [], "left_out": [], "parked": None, "rewrote": {}})
+    st["active"], st["rebaseline"] = t["id"], None
     st["violations"] = []
     notes = unignore_scoped(store, t)
-    if notes and any("no longer ignores" in n for n in notes):
+    if not resumed and notes and any("no longer ignores" in n for n in notes):
         tree, _ = snapshot(repo, cfg)
         t.update({"start_tree": tree, "preexisting_untracked": untracked_list(repo, cfg)})
     set_ref(repo, t["id"] + "/start", tree, "sci %s start" % t["id"])
-    t["preexisting_dirty"] = dirty_tracked(repo, cfg) if head_sha(repo) else []
+    t["preexisting_dirty"] = dirty
     store.log("TASK_START", task=t["id"], msg=t["title"], tree=tree)
-    lines = task_card(t) + notes
+    lines = task_card(t) + aside + notes
     if t["preexisting_dirty"]:
         lines.append("  WARNING: uncommitted changes from before this task: %s. Avoid editing them; `.sci/sci done` "
                      "commits whole files." % ", ".join(t["preexisting_dirty"][:6]))
@@ -5043,7 +5166,7 @@ def cmd_task_start(args):
         if missing:
             refuse("%s depends on unfinished %s." % (t["id"], ", ".join(missing)), "Start %s first." % missing[0])
         if cur and untouched(store, cur):
-            cur["status"] = "todo"  # started by `done`, and nothing happened in it
+            cur.update({"status": "todo", "start_tree": None})  # started by `done`, and nothing happened in it
             drop_refs(store.repo, cur["id"])
         elif cur:
             refuse("%s is already active. One task at a time." % cur["id"],
@@ -5084,8 +5207,11 @@ def cmd_task_block(args):
             tree, _ = snapshot(repo, cfg)
             p = save_attempt_patch(repo, t, t["start_tree"], tree, "parked-%d" % int(time.time()))
             if p:
-                print("Saved %s's current changes to %s (they stay in the working tree)." % (t["id"], repo.rel(p)))
-            st["active"] = None
+                print("Its changes stay in the working tree until another task starts. Then sci puts them aside, and brings "
+                      "them back when %s starts again. A copy: %s" % (t["id"], repo.rel(p)))
+            st["active"], t["parked"] = None, {}
+            early = committed_tests(store, t, tree) if cfg.get("regress_cmd") or cfg.get("test_cmd") else []
+            st["rebaseline"] = {"task": t["id"], "files": early} if early else None
         t["status"] = "blocked"
         t["block_reason"] = args.reason
         store.log("TASK_BLOCK", task=t["id"], msg=args.reason)
@@ -7460,6 +7586,7 @@ def cmd_baseline(args):
         if excused:
             add_review(st, st.get("active"), "baseline", "recorded again after work had begun, with %d more known failure(s): "
                        "%s" % (len(excused), ", ".join(excused[:8])))
+        st["rebaseline"] = None
         st["baseline"] = {"t": now_iso(), "cmd": cmd, "rc": r.rc, "failures": r.failing, "head": head_sha(repo),
                           "failed_n": failure_count(r.lines), "summary": bool(r.summary)}
         enrolled = args.cmd or not cfg.get("regress_cmd") or switched
@@ -7608,7 +7735,8 @@ def cmd_report(args):
     for t in st["tasks"]:
         L.append("- %s [%s] %s%s" % (t["id"], t["status"], t["title"],
                                      (" (commit %s)" % t["commit"][:10]) if t.get("commit") else
-                                     (" -- blocked: " + t.get("block_reason", "")) if t["status"] == "blocked" else ""))
+                                     (" -- blocked: " + t.get("block_reason", "")) if t["status"] == "blocked" else "")
+                 + aside_text(t))
     if asked:
         L += ["", "What you asked for (the agent: say for each what was done, and what was not):"] + [
             '- %s: "%s"' % (q["id"], digest(q["text"], 400)) for q in asked]
@@ -7674,6 +7802,16 @@ def cmd_purge(args):
         refuse("HUMAN ONLY: purge deletes .sci/ and all sci refs and backups in this repo (a human adds --yes).",
                "Do not purge. If the human asked for it, ask them to run it themselves.")
     with run_lock(repo):  # refuses while a job runs; released first, since Windows cannot delete an open file
+        store = Store(repo)
+        with contextlib.suppress(Refuse, OSError, ValueError, KeyError):
+            store.load()
+        for t in [t for t in (store.st or {}).get("tasks") or [] if (t.get("parked") or {}).get("aside")]:
+            lines = bring_back(store, t, snapshot(repo, store.cfg)[0])  # the only copy of a parked task's work
+            out(lines)
+            if any("WARNING" in x for x in lines):
+                refuse("Not purged: that would delete the only copy of it.")
+            t["parked"] = {}
+            store.save()
         drop_refs(repo, "")
     shutil.rmtree(str(repo.backup_dir), ignore_errors=True)
     for _ in range(20):  # a worker that just finished may still be exiting
@@ -7698,7 +7836,9 @@ PLAN
   objective "..."                 set the overall goal
   task add "title" --verify "cmd" [--scope GLOB]... [--inv "invariant"]... [--dep T1]... [--why "..."]
   task list | task show [ID] | task start [ID]
-  task block ID --reason "question for the human" | task unblock ID [--answer "..."]
+  task block ID --reason "question for the human"    park a task: its unfinished files are put aside while others
+                                  run, and come back, still locked, when it starts again
+  task unblock ID [--answer "..."]
   task amend [ID] [--verify ..] [--title ..] [--inv ..] [--drop-inv ..] [--scope ..] [--dep ..] --reason "..."
   task scope GLOB...              widen the active task's scope (logged)
 UNDERSTAND

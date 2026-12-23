@@ -344,6 +344,217 @@ class TestPlanning(unittest.TestCase):
         self.assertIn("periodic", st["notes"][-1]["text"])
 
 
+class TestParkedTasks(unittest.TestCase):
+    """A question to the human parks the task, and the agent goes on with another one. Nothing of either may get lost."""
+
+    @staticmethod
+    def case_for(name, want):
+        return ("import unittest\nfrom pkg.%s import %s\n\n\nclass T(unittest.TestCase):\n    def test_%s(self):\n"
+                "        self.assertEqual(%s(), %d)\n" % (name, name, name, name, want))
+
+    def parked(self, sb, *scope):
+        """T1 `two` is half done and parked with a question; T2 `three` waits."""
+        sb.init(test_cmd="%s discover -s tests -t . -q" % UT)
+        sb.ok("baseline")
+        for name in ("two", "three"):
+            sb.ok("task", "add", name, "--verify", "%s tests.test_%s -q" % (UT, name), "--scope", "pkg/%s.py" % name,
+                  *[x for p in scope for x in ("--scope", p)])
+        sb.ok("task", "start")
+        sb.write("tests/test_two.py", self.case_for("two", 2))
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write("pkg/two.py", "def two():\n    return 0  # up or down?\n")
+        if "pkg/core.py" in scope:
+            sb.write("pkg/core.py", "# Two.\n" + sb.read("pkg/core.py"))
+        sb.write("demo.py", sb.read("demo.py") + "# the human's edit\n")
+        out = sb.ok("task", "block", "T1", "--reason", "round up or down?")
+        self.assertIn("brings them back when T1 starts again", out)
+
+    def three(self, sb):
+        out = sb.ok("task", "start")
+        sb.write("tests/test_three.py", self.case_for("three", 3))
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write("pkg/three.py", "def three():\n    return 3\n")
+        return out
+
+    def test_the_next_task_does_not_see_it_and_it_comes_back(self):
+        sb = Sandbox(self)
+        self.parked(sb)
+        out = self.three(sb)
+        self.assertIn("Put aside until T1 starts again (its unfinished files): pkg/two.py, tests/test_two.py", out)
+        self.assertFalse((sb.root / "pkg/two.py").exists() or (sb.root / "tests/test_two.py").exists())
+        self.assertIn("the human's edit", sb.read("demo.py"))  # outside the scope of T1: left alone
+        out = sb.ok("done", "-m", "feat: three")  # its suite runs all tests, and T1's would fail
+        self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(), ["pkg/three.py", "tests/test_three.py"])
+        self.assertIn("NEXT: Remaining tasks are blocked. Ask the human: T1: round up or down?. With the answer: `.sci/sci "
+                      "task unblock T1 --answer", out)
+        self.assertIn("T1 [blocked] two -- blocked: round up or down? (its unfinished files are put aside; they come back "
+                      "when it starts again: pkg/two.py, tests/test_two.py)", sb.ok("report"))
+        sb.ok("task", "unblock", "T1", "--answer", "up")
+        out = sb.ok("task", "start")
+        self.assertIn("Back from before the break: pkg/two.py, tests/test_two.py", out)
+        self.assertIn("NEXT: The tests are locked.", out)
+        self.assertEqual(sb.read("tests/test_two.py"), self.case_for("two", 2))
+        sb.write("pkg/two.py", "def two():\n    return 2\n")
+        sb.ok("done", "-m", "feat: two", "--allow-outside", "the human's edit")
+        self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(),
+                         ["demo.py", "pkg/two.py", "tests/test_two.py"])
+
+    def test_work_from_before_the_question_is_in_the_commit(self):
+        """The commit held only what changed after the answer, and said DONE."""
+        sb = Sandbox(self)
+        self.parked(sb, "pkg/core.py")
+        sb.ok("task", "unblock", "T1", "--answer", "up")
+        out = sb.ok("task", "start", "T1")
+        self.assertIn("Goes on with its changes from before the break: demo.py, pkg/core.py, pkg/two.py, tests/test_two.py", out)
+        sb.write("pkg/two.py", "def two():\n    return 2\n")
+        rc, out = sb.sci("done", "-m", "feat: two")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Changes outside T1's scope: demo.py", out)
+        sb.ok("restore", "--paths", "demo.py")
+        sb.ok("done", "-m", "feat: two")
+        self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(),
+                         ["pkg/core.py", "pkg/two.py", "tests/test_two.py"])
+        self.assertEqual(sb.git("status", "--porcelain"), "")
+
+    def test_the_lock_outlives_the_break(self):
+        sb = Sandbox(self)
+        self.parked(sb)
+        sb.ok("task", "unblock", "T1")
+        sb.ok("task", "start", "T1")
+        sb.write("tests/test_two.py", self.case_for("two", 0))
+        rc, out = sb.sci("check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("LOCKED FILE CHANGED: tests/test_two.py", out)
+        self.assertEqual(sb.sci("lock", "tests/test_two.py")[0], 2)
+
+    def test_changes_of_both_tasks_to_one_file_are_merged(self):
+        sb = Sandbox(self)
+        self.parked(sb, "pkg/core.py")
+        self.three(sb)
+        self.assertNotIn("Two.", sb.read("pkg/core.py"))
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTHREE = 3\n")
+        sb.ok("done", "-m", "feat: three")
+        sb.ok("task", "unblock", "T1")
+        self.assertNotIn("WARNING", sb.ok("task", "start"))
+        self.assertTrue(sb.read("pkg/core.py").startswith("# Two.\n"))
+        self.assertIn("THREE = 3", sb.read("pkg/core.py"))
+
+    def test_a_conflict_keeps_the_newer_file_and_says_so(self):
+        sb = Sandbox(self)
+        self.parked(sb, "pkg/core.py")
+        self.three(sb)
+        newer = "# Three.\n" + sb.read("pkg/core.py")
+        sb.write("pkg/core.py", newer)
+        sb.ok("done", "-m", "feat: three")
+        sb.ok("task", "unblock", "T1")
+        out = sb.ok("task", "start")
+        self.assertIn("WARNING: pkg/core.py changed meanwhile, and what T1 had changed there does not merge. See its version "
+                      "with `git show refs/sci/T1/parked:pkg/core.py`", out)
+        self.assertEqual(sb.read("pkg/core.py"), newer)
+        self.assertIn("Two.", sb.git("show", "refs/sci/T1/parked:pkg/core.py"))
+        self.assertIn("return 0", sb.read("pkg/two.py"))
+
+    def test_what_the_human_committed_meanwhile_stays(self):
+        sb = Sandbox(self)
+        self.parked(sb)
+        sb.write("pkg/two.py", "def two():\n    return 2  # up\n")
+        sb.git("add", "pkg/two.py")
+        sb.git("commit", "-q", "-m", "the human answers in code")
+        out = self.three(sb)
+        self.assertIn("(its unfinished files): tests/test_two.py", out)
+        self.assertIn("# up", sb.read("pkg/two.py"))
+        sb.ok("done", "-m", "feat: three")
+        sb.ok("task", "unblock", "T1")
+        sb.ok("task", "start")
+        self.assertIn("# up", sb.read("pkg/two.py"))
+        sb.ok("check")
+
+    def test_an_unfinished_test_that_was_committed_by_hand(self):
+        """It cannot be put aside, and every other task's suite would fail on it: a dead end."""
+        sb = Sandbox(self)
+        sb.init(test_cmd="%s discover -s tests -t . -q" % UT)
+        sb.ok("baseline")
+        for name in ("two", "three"):
+            sb.ok("task", "add", name, "--verify", "%s tests.test_%s -q" % (UT, name), "--scope", "pkg/%s.py" % name)
+        sb.ok("task", "start")
+        sb.write("tests/test_two.py", self.case_for("two", 2))
+        sb.write("pkg/two.py", "def two():\n    return 0\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "wip")
+        out = sb.ok("task", "block", "T1", "--reason", "round up or down?")
+        self.assertIn("NEXT: T1 is not finished, but its test is in the commits already (tests/test_two.py)", out)
+        self.assertIn("Record that: `.sci/sci baseline`.", out)
+        self.assertIn("NEXT: Start the next task", sb.ok("baseline"))
+        self.three(sb)
+        sb.ok("done", "-m", "feat: three")
+        self.assertIn("1 more known failure(s): tests.test_two.T.test_two", sb.ok("review"))
+        sb.ok("task", "unblock", "T1")
+        sb.ok("task", "start")
+        self.assertEqual(sb.sci("check")[0], 1)  # known, but not in its own task
+        sb.write("pkg/two.py", "def two():\n    return 2\n")
+        sb.ok("done", "-m", "feat: two")
+
+    def test_every_kind_of_change_survives_the_break(self):
+        """Modes, links, deletions, line endings, and a file that became a folder."""
+        sb = Sandbox(self)
+        sb.write("pkg/plan.txt", "one\ntwo\nthree\nfour\nfive\n")
+        sb.write("pkg/gone.txt", "old\n")
+        sb.write("pkg/tool.sh", "echo\n")
+        sb.write("pkg/kind", "a file\n")
+        with open(str(sb.root / "pkg/dos.txt"), "wb") as f:
+            f.write(b"a\r\nb\r\nc\r\nd\r\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "more files")
+        sb.init(test_cmd="%s discover -s tests -t . -q" % UT)
+        for name in ("one", "two"):
+            sb.ok("task", "add", name, "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/**")
+        sb.ok("task", "start")
+        (sb.root / "pkg/gone.txt").unlink()
+        (sb.root / "pkg/kind").unlink()
+        sb.write("pkg/kind/inner.txt", "now a folder\n")
+        sb.write("pkg/plan.txt", "one!\ntwo\nthree\nfour\nfive\n")
+        with open(str(sb.root / "pkg/dos.txt"), "wb") as f:
+            f.write(b"a!\r\nb\r\nc\r\nd\r\n")
+        if os.name != "nt":
+            os.chmod(str(sb.root / "pkg/tool.sh"), 0o755)
+            os.symlink("plan.txt", str(sb.root / "pkg/link"))
+        sb.ok("task", "block", "T1", "--reason", "which name?")
+        out = sb.ok("task", "start", "T2")
+        self.assertEqual(sb.git("status", "--porcelain"), "", out)  # as if T1 had never started
+        self.assertEqual(sb.read("pkg/kind"), "a file\n")
+        self.assertIn("put aside", sb.ok("resume"))
+        self.assertIn("put aside", sb.ok("task", "show", "T1"))
+        sb.write("pkg/plan.txt", "one\ntwo\nthree\nfour\nfive!\n")
+        with open(str(sb.root / "pkg/dos.txt"), "wb") as f:
+            f.write(b"a\r\nb\r\nc\r\nd!\r\n")
+        sb.write("pkg/gone.txt", "newer\n")
+        sb.ok("lock", "--none", "text files only")
+        sb.ok("done", "-m", "feat: two")
+        sb.ok("task", "unblock", "T1")
+        out = sb.ok("task", "start", "T1")
+        self.assertIn("WARNING: pkg/gone.txt changed meanwhile, and what T1 had done was to delete that. Still right?", out)
+        self.assertNotIn("does not merge", out)
+        self.assertEqual(sb.read("pkg/gone.txt"), "newer\n")
+        self.assertEqual(sb.read("pkg/kind/inner.txt"), "now a folder\n")
+        self.assertEqual(sb.read("pkg/plan.txt"), "one!\ntwo\nthree\nfour\nfive!\n")
+        with open(str(sb.root / "pkg/dos.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"a!\r\nb\r\nc\r\nd!\r\n")
+        if os.name != "nt":
+            self.assertTrue(os.access(str(sb.root / "pkg/tool.sh"), os.X_OK))
+            self.assertEqual(os.readlink(str(sb.root / "pkg/link")), "plan.txt")
+        self.assertNotIn("put aside", sb.ok("resume"))
+
+    def test_purge_brings_parked_work_back_first(self):
+        sb = Sandbox(self)
+        self.parked(sb)
+        sb.ok("task", "start")
+        self.assertFalse((sb.root / "pkg/two.py").exists())
+        self.assertIn("Back from before the break: pkg/two.py", sb.ok("purge", "--yes"))
+        self.assertTrue((sb.root / "pkg/two.py").exists() and (sb.root / "tests/test_two.py").exists())
+
+
 class TestRequests(unittest.TestCase):
     """What the human asked for, in their words: a summary drops it, and a plan holds only what the agent made of it."""
 
