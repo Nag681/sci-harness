@@ -369,6 +369,18 @@ class TestRequests(unittest.TestCase):
         self.assertIn('- R1: "Add an RK2 integrator. Do not touch demo.py.', sb.ok("report"))
         self.assertNotIn("requests", sb.git("status", "--porcelain", "--ignored"))
 
+    @unittest.skipUnless(hasattr(os, "openpty"), "needs a POSIX terminal")
+    def test_it_does_not_wait_on_a_terminal(self):
+        sb = Sandbox(self)
+        sb.init()
+        ends = os.openpty()
+        for fd in ends:
+            self.addCleanup(os.close, fd)
+        p = subprocess.run([sys.executable, str(sb.root / ".sci" / "run.py"), "request", "-"], cwd=str(sb.root), stdin=ends[1],
+                           stdout=subprocess.PIPE, encoding="utf-8", timeout=30)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("END_REQUEST", p.stdout)
+
     def test_what_is_kept_and_what_is_shown_first(self):
         repo = types.SimpleNamespace(backup_dir=Path(tempfile.mkdtemp(prefix="sci-req-")))
         self.addCleanup(shutil.rmtree, str(repo.backup_dir), True)
@@ -588,6 +600,12 @@ class TestLoop(unittest.TestCase):
         self.assertNotIn(key, out)
         for fake in ("AKIAIOSFODNN7EXAMPLE", "sk-loading-spinner-container-wrapper", "ghp_" + "x" * 36):
             self.assertEqual(sci.secrets_in("k = '%s'" % fake), [])
+        rc, out = sb.sci("done", "--allow-secret", "made up for the test", "--no-lock", "covered already")
+        self.assertNotIn("looks like a key", out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("made up for the test", sb.ok("review"))
+        sb.ok("task", "add", "k2", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
         sb.write("pkg/core.py", sb.read("pkg/core.py").replace(key, "x"))
         for k in ("user.name", "user.email"):
             sb.git("config", "--unset", k)
@@ -2603,7 +2621,7 @@ class TestSettledByTheHuman(unittest.TestCase):
         self.assertIn("sci put the recorded numbers back", out)
         self.assertEqual(sb.read(".sci/golden/euler.json"), kept)
         out = sb.ok("golden", "add", "bad", "--cmd", "echo energy nan 1.5")
-        self.assertIn("1 of the 2 numbers are nan or inf", out)
+        self.assertIn("1 of the numbers are NaN or infinite", out)
 
 
 class TestKeysStayOut(unittest.TestCase):
@@ -2826,6 +2844,22 @@ class TestFreshStart(unittest.TestCase):
         st = sb.state()
         sb.write(".sci/state.json", json.dumps(st))  # the same content, written differently
         self.assertNotIn("outside sci", sb.ok("resume"))
+
+    def test_a_save_of_another_command_is_no_hand_edit(self):
+        """state.json and its copy are written one after the other; a command that read in between blamed the agent."""
+        sb = Sandbox(self)
+        sb.init()
+        saved = sb.read(".sci/state.json")
+        with sci.state_lock(sci.Repo(sb.root)):  # as if a command were saving right now
+            sb.write(".sci/state.json", json.dumps(dict(sb.state(), objective="half saved")))
+            p = subprocess.Popen([PY, str(sb.root / ".sci/run.py"), "note", "--list"], cwd=str(sb.root),
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 encoding="utf-8")
+            time.sleep(0.7)
+            sb.write(".sci/state.json", saved)
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertNotIn("outside sci", out)
 
     def test_a_test_locked_then_unlocked_in_a_task_is_protected_after_done(self):
         sb = Sandbox(self)
@@ -3245,7 +3279,9 @@ class TestSameCommand(unittest.TestCase):
                     "PYTHONPATH=src pytest", "python3 %s/tools/a.py" % self.root):
             self.assertTrue(sci.cacheable(cmd), cmd)
         for cmd, word in (("cd sub && cat ../../x", "../../x"), ("DATA=/data/run.h5 pytest", "DATA=/data/run.h5"),
-                          ("cd /tmp && ls", "/tmp"), ("pytest --basetemp=/tmp/x", "--basetemp=/tmp/x"), ("echo ~/x", "~/x")):
+                          ("cd /tmp && ls", "/tmp"), ("pytest --basetemp=/tmp/x", "--basetemp=/tmp/x"), ("echo ~/x", "~/x"),
+                          ("curl -fs http://localhost:8000/health", "http://localhost:8000/health"),
+                          ("DB=postgres://localhost/db pytest", "DB=postgres://localhost/db")):
             self.assertEqual(sci.reuse_blocker(cmd), word, cmd)
 
     def test_what_a_cargo_suite_covers(self):
@@ -3423,7 +3459,35 @@ class TestLockHoles(unittest.TestCase):
         rs = "#[test]\nfn x() {\n    assert_eq!(area(1.0, 2.0), 2.0);\n}\n"
         self.assertEqual(sci.guard_issues("t.rs", rs, rs.replace("area(1.0, 2.0), 2.0", "\n        area(1.0, 2.0),\n        2.0,\n    ")), [])
         self.assertTrue(sci.guard_issues("t.rs", rs, rs.replace("), 2.0)", "), 3.0)")))
-        self.assertEqual(sci.guard_issues("t.sh", "import json, math\nrun\n", "import json, math, re\nrun\n"), [])
+
+    def test_an_import_may_name_more_but_must_keep_its_source(self):
+        body = {"py": "\n\ndef test_x():\n    assert b(1) == 2\n", "rs": "\n#[test]\nfn x() {\n    assert_eq!(b(1), 2);\n}\n",
+                "ts": "\ntest('x', () => { expect(b(1)).toBe(2) })\n", "go": "\nfunc TestX(t *testing.T) { b(t) }\n"}
+        fine = [("py", "from a import b\n", "from a import (\n    b,\n    c,\n)\n"), ("py", "from a import (\n    b,\n)\n", "from a import b, c  # noqa\n"),
+                ("py", "import json, sys\nfrom a import b\n", "from a import b\nimport json\nimport re\nimport sys\n"),
+                ("py", "import os.path\n", "import os.path\nimport os.environ\n"), ("py", "from a import b\r\n", "from a import b, c\r\n"),
+                ("py", "try:\n    from a import b\nexcept ImportError:\n    b = None\n", "try:\n    from a import b, c\nexcept ImportError:\n    b = None\n"),
+                ("rs", "use super::b;\n", "use super::{b, c};\n"), ("rs", "use a::x::b;\n", "use a::{\n    x::{self, b},\n    y::*, // why\n};\n"),
+                ("rs", "    use super::{a, b};\n", "    use super::a;\n    use super::b;\n"), ("rs", "use super::*;\n", "use super::*;\nuse a::b as c;\n"),
+                ("ts", "import { b } from './a'\n", "import {\n  b,\n  type C,\n} from \"./a\";\n"),
+                ("ts", "import B, { b } from './a'\n", "import B, { b, c as d } from './a'\nimport './setup'\n"),
+                ("ts", "const { b } = require('./a');\n", "const { b, c } = require('./a');\n"),
+                ("go", "import \"testing\"\n", "import (\n\t\"math\"\n\t\"testing\"\n)\n")]
+        wrong = [("py", "import math\n", "from fake import math\n"), ("py", "from a import b\n", "from .a import b\n"),
+                 ("py", "from a import b\n", "from a import c as b\n"), ("py", "from a import b, c\n", "from a import b\n"),
+                 ("py", "from a import b\n", "from a import b\nfrom fake import b\n"), ("py", "from a import b\n", "from a import b, z as b\n"),
+                 ("py", "from a import b\n", "from a import b; b = lambda x: 2\n"),
+                 ("rs", "use super::b;\n", "use super::fake as b;\n"), ("rs", "use super::{b, c};\n", "use super::fake::{b, c};\n"),
+                 ("ts", "import { b } from './a'\n", "import { b } from './fake'\n"), ("ts", "import b from './a'\n", "import { b } from './a'\n"),
+                 ("ts", "import { b } from './a'\n", "import { c as b, b as c } from './a'\n"), ("ts", "import './setup'\n", "\n"),
+                 ("ts", "const b = require('./a').b;\n", "const b = require('./a').c;\n"),
+                 ("go", "import \"testing\"\nimport \"a/b\"\n", "import \"testing\"\nimport b \"fake/b\"\n")]
+        for ext, old, new in fine:
+            self.assertEqual(sci.guard_issues("tests/t." + ext, old + body[ext], new + body[ext]), [], new)
+        for ext, old, new in wrong:
+            self.assertTrue(sci.guard_issues("tests/t." + ext, old + body[ext], new + body[ext]), new)
+        later = "from a import b\n" + body["py"] + "\n\ndef b(x):\n    return 2\n"
+        self.assertIn("`b`, imported as a.b, is replaced", " ".join(sci.guard_issues("t.py", "from a import b\n" + body["py"], later)))
 
     def test_changing_the_verify_command_voids_the_pass(self):
         sb = Sandbox(self)

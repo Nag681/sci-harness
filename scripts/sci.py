@@ -1622,6 +1622,25 @@ def py_test_issues(text):
             return "%s.%s" % (target_name(t.value) or "?", t.attr)
         return None
 
+    def replaced(body):
+        """Names a test file imports and then binds to something else, so its tests check that instead."""
+        origin = {}
+        for node in body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                src = "" if isinstance(node, ast.Import) else "%s%s." % ("." * node.level, node.module or "")
+                got = [(a.asname or a.name.split(".")[0], src + (a.name if a.asname or src else a.name.split(".")[0]))
+                       for a in node.names if a.name != "*"]
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                got = [(node.name, None)]
+            else:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+                got = [(x.id, None) for t in targets for x in ast.walk(t) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+            for name, src in got:
+                if name in origin and origin[name] != src:
+                    issues.add("`%s`, imported as %s, is replaced by %s further down" % (name, origin[name], src or "another definition"))
+                elif src:
+                    origin[name] = src
+
     def scan(body, where):
         seen, classes = set(), set()
         for node in body:
@@ -1659,6 +1678,7 @@ def py_test_issues(text):
                                    % (name, "deleted" if isinstance(node, ast.Delete) else "replaced by an assignment",
                                       where))
 
+    replaced(tree.body)
     scan(tree.body, "the module")
     return issues
 
@@ -2002,24 +2022,85 @@ def weakening_issues(path, hunks, old_text=None, new_text=None, strict=False):
     return out
 
 
-IMPORT_RE = re.compile(r"^\s*(?:from\s+[\w.]+\s+import\b|import\b|(?:pub\s+)?use\s|#\s*include\b|"
-                       r"(?:const|let|var)\s[^=]*=\s*(?:await\s+)?(?:require|import)\s*\()")
+_EOL = r"[ \t]*\r?(?:\n|\Z)"
+RS_USE_RE = re.compile(r"^[ \t]*(?:pub(?:\s*\([^()]*\))?\s+)?use\s+([^;]+);" + _EOL, re.M)
+JS_IMPORT_RE = re.compile(r"^[ \t]*(?:import\b([^'\"`;=()]*)|(?:const|let|var)\s+([\w$]+|\{[^{}]*\})\s*=\s*(?:await\s+)?"
+                          r"(?:require|import)\s*\(\s*)(['\"])([^'\"\n]+)\3[ \t]*\)?[ \t]*;?[ \t]*(?://[^\n]*)?" + _EOL, re.M)
+GO_IMPORT_RE = re.compile(r"^import[ \t]*(?:\(([^()]*)\)|((?:[\w.]+[ \t]+)?\"[^\"\n]+\"))" + _EOL, re.M)
+
+
+def rust_use_names(tree, prefix=""):
+    """Every (name, full path) that the tree of a `use` item brings in: `a::{b, c as d}` -> (b, a::b), (d, a::c)."""
+    head, brace, rest = tree.partition("{")
+    if not brace:
+        full, _, alias = (prefix + " ".join(tree.split())).partition(" as ")
+        full = full.replace(" ", "")
+        return {(alias or full.rsplit("::", 1)[-1], full)} if tree.strip() else set()
+    found, depth, item = set(), 0, ""
+    for c in rest[:rest.rfind("}")] + ",":
+        depth += (c == "{") - (c == "}")
+        if c == "," and not depth:
+            found |= rust_use_names(item, prefix + "".join(head.split()))
+            item = ""
+        else:
+            item += c
+    return found
+
+
+def imports_of(path, text):
+    """What the import statements of a test file bring in, as (name, where it comes from), and the text without these
+    statements; None where sci does not read imports."""
+    found, cut = set(), []
+    if path.endswith(".py"):
+        try:
+            nodes = [n for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.Import, ast.ImportFrom))]
+        except (SyntaxError, ValueError):
+            return None
+        lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text)
+        for n in nodes:
+            src = "" if isinstance(n, ast.Import) else "%s%s:" % ("." * n.level, n.module or "")
+            found |= {(a.asname or a.name, src + a.name) for a in n.names}
+            a, b = n.lineno - 1, n.end_lineno - 1
+            tail = lines[b].encode("utf-8")[n.end_col_offset:].decode("utf-8", "replace").strip()
+            if not lines[a][:n.col_offset].strip() and (not tail or tail.startswith("#")):
+                cut.append((a, b + 1))  # alone on its lines
+        for a, b in sorted(cut, reverse=True):
+            del lines[a:b]
+        return found, "".join(lines)
+    if path.endswith(".rs"):
+        spans = list(RS_USE_RE.finditer(rust_mask(text)))
+        found = {x for m in spans for x in rust_use_names(m.group(1))}
+    elif re.search(r"\.[cm]?[jt]sx?$", path):
+        spans = list(JS_IMPORT_RE.finditer(text))
+        for m in spans:
+            src = m.group(4)
+            words = re.sub(r"//[^\n]*|/\*.*?\*/", " ", re.sub(r"\bfrom\s*$", "", m.group(1) or m.group(2) or ""), flags=re.S)
+            braces = re.search(r"\{([^{}]*)\}", words)
+            named = braces.group(1).split(",") if braces else []
+            found |= {("", src)} | {(" ".join(x.split()), src + sep) for sep, xs in (
+                (" {}", named), ("", re.sub(r"\{[^{}]*\}", "", words).split(","))) for x in xs if x.strip()}
+    elif path.endswith(".go"):
+        spans = list(GO_IMPORT_RE.finditer(text))
+        found = {(" ".join(x.split()), "") for m in spans for x in re.split(r"[\n;]", m.group(1) or m.group(2)) if x.strip()}
+    else:
+        return None
+    for m in reversed(spans):
+        text = text[:m.start()] + text[m.end():]
+    return found, text
 
 
 def guard_issues(path, old, new):
-    """What an edit did to a guarded test: [] when it only added lines, or changed nothing but comments, layout or an
-    import that now names more; else what weakening_issues finds, any other changed line included."""
-    if old == new or (path.endswith((".py", ".rs")) and same_syntax(old, new, path=path)):
+    """What an edit did to a guarded test: [] when it only added lines, or changed nothing but comments, layout or
+    imports that still bring in the same things from the same places; else what weakening_issues finds, any other
+    changed line included."""
+    def same(a, b):
+        return a == b or (path.endswith((".py", ".rs")) and same_syntax(a, b, path=path))
+    if same(old, new):
         return []
-    hunks = parse_hunks("\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)))
-    for h in hunks:
-        for ln in [x for x in h["rem"] if IMPORT_RE.match(x)]:
-            names = set(re.findall(r"[\w.]+", ln))
-            for a in h["add"]:
-                got = set(re.findall(r"[\w.]+", a))
-                if IMPORT_RE.match(a) and names <= got and "as" not in got - names:
-                    h["rem"].remove(ln)
-                    break
+    a, b, hunks = imports_of(path, old), imports_of(path, new), []
+    was, now = (a[1], b[1]) if a and b and a[0] <= b[0] else (old, new)
+    if not same(was, now):
+        hunks = parse_hunks("\n".join(difflib.unified_diff(was.splitlines(), now.splitlines(), lineterm="", n=0)))
     return weakening_issues(path, hunks, old, new, strict=True)
 
 
@@ -2434,7 +2515,8 @@ def step_fp(store, tree, cmd):
 
 def reuse_blocker(cmd):
     """The word of a command that keeps sci from reusing its PASS, because it can name something outside the repository
-    that changes unseen, or None. The program itself may come from anywhere (`../venv/bin/python -m pytest`)."""
+    that changes unseen (a file, a server), or None. The program itself may come from anywhere
+    (`../venv/bin/python -m pytest`)."""
     root, s = _ROOT[0] if _ROOT else None, simple_cmd(cmd)
     folder, toks = (s.dir, ["%s=%s" % e for e in s.env] + list(s.words[1:])) if s else (".", verify_tokens(cmd))
     for k, tok in enumerate(toks):
@@ -2442,7 +2524,7 @@ def reuse_blocker(cmd):
         if (name and name.group(1) in PLUMBING_ENV) or (not s and not name and (k == 0 or toks[k - 1] in ("&&", ";"))):
             continue
         v = tok.split("=", 1)[-1] if tok.startswith("-") or name else tok
-        if v.startswith(("~", "$")) or (("/" in v or v == "..") and inside_repo(root, folder, v) is None):
+        if v.startswith(("~", "$")) or "://" in v or (("/" in v or v == "..") and inside_repo(root, folder, v) is None):
             return tok
     return None
 
@@ -3282,7 +3364,7 @@ def blame_tasks(covered, failures):
 
 # A quoted heredoc: in double quotes the shell would run a `$(...)` or a backtick of the message.
 SAVE_REQUEST = ('.sci/sci request "<their message>"' if WINDOWS else
-                ".sci/sci request - <<'EOF' (next lines: their message, then a line EOF).")
+                ".sci/sci request - <<'END_REQUEST' (next lines: their message, then a line END_REQUEST).")
 
 
 def finish_text(t):
@@ -6783,6 +6865,8 @@ def cmd_request(args):
     store = load_store()
     repo, words = store.repo, args.text or []
     if words == ["-"]:
+        if sys.stdin is None or sys.stdin.isatty():
+            refuse("`request -` reads the message from standard input, and there is none.", SAVE_REQUEST)
         words = [sys.stdin.read()]
     if not words or all(re.match(r"(?i)r\d+$", w) for w in words):
         reqs = [q for q in load_requests(repo) if not words or q["id"] in [w.upper() for w in words]]
@@ -6954,10 +7038,6 @@ def cmd_golden(args):
             store.save()
         print("Golden %s %s: %d numbers, rtol=%g atol=%g (reproducible across 2 runs)." % (
             name, "recorded" if a == "add" else "re-recorded", len(vals), rtol, atol))
-        odd = sum(1 for v in vals if v != v or v in (float("inf"), float("-inf")))
-        if odd:
-            print("WARNING: %d of the %d numbers are nan or inf. A golden that records a broken run accepts a broken run: "
-                  "check the command before you rely on it." % (odd, len(vals)))
         zeros = sum(1 for v in vals if v == 0.0)
         if zeros and atol == 0.0:
             print("  note: %d of the numbers are exactly 0, and with atol=0 any round-off there (1e-17) fails. If "
@@ -7414,7 +7494,7 @@ START / RECOVER
   resume                          live briefing + NEXT (run after any compaction or when unsure)
   init --objective "..."          once per repo (from the skill: %s <skill>/scripts/sci.py init)
 PLAN
-  request - <<'EOF'               save what the human asks for, word for word (stdin); alone: list; R3: show one
+  request - <<'END_REQUEST'       save what the human asks for, word for word (stdin); alone: list; R3: show one
   objective "..."                 set the overall goal
   task add "title" --verify "cmd" [--scope GLOB]... [--inv "invariant"]... [--dep T1]... [--why "..."]
   task list | task show [ID] | task start [ID]
