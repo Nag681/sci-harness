@@ -201,6 +201,27 @@ def replace_dir(src, dst):
             time.sleep(0.5)
 
 
+def files_in(d):
+    return {Path(root, f).relative_to(d) for root, _, files in os.walk(str(d)) for f in files}
+
+
+def refresh_dir(new, dst):
+    """Give folder `dst` the files of `new`, one by one. The folder itself stays: the sandbox or container of a running
+    agent has that very folder mounted, and would show an empty one if another took its place."""
+    fresh = files_in(new)
+    for f in sorted(fresh, key=lambda f: (f.name in ("SKILL.md", MARK), str(f))):  # what describes the rest comes last
+        (dst / f).parent.mkdir(parents=True, exist_ok=True)
+        part = dst / f.with_name(f.name + ".new-sci")
+        shutil.copy2(str(new / f), str(part))  # `dst` can be another file system: a mounted volume
+        os.replace(str(part), str(dst / f))
+    for f in files_in(dst) - fresh:
+        os.unlink(str(dst / f))
+    for root, _, _ in os.walk(str(dst), topdown=False):
+        if root != str(dst) and not os.listdir(root):
+            os.rmdir(root)
+    remove_path(new)
+
+
 def backup_dir(prefix):
     return prefix / "backups"
 
@@ -237,6 +258,8 @@ def install_home(plan, home_dir, prefix):
             remove_path(p)
     shutil.copytree(str(HERE), str(tmp), ignore=IGNORE)
     write_mark(tmp, "installed-copy")
+    if home_dir.is_dir() and not os.path.islink(str(home_dir)) and not WINDOWS:  # there, files in use block it halfway
+        return refresh_dir(tmp, home_dir)
     if os.path.lexists(str(home_dir)):
         replace_dir(home_dir, old)
     replace_dir(tmp, home_dir)

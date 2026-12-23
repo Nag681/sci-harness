@@ -2044,6 +2044,30 @@ class TestBackground(unittest.TestCase):
         self.assertIn("No background job is running", sb.ok("cancel"))
         self.assertEqual(sb.state()["tasks"][0].get("last_check"), None)
 
+    @unittest.skipIf(WINDOWS, "a sandbox with process numbers of its own")
+    def test_cancel_stops_a_job_in_another_sandbox_and_no_other_program(self):
+        sb = Sandbox(self)
+        self._slow_task(sb)
+        rc, out = sb.sci("check", "--wait", "1")
+        self.assertEqual(rc, sci.JOB_RUNNING, out)
+        real, job = self._job(sb), sb.root / ".sci" / "jobs" / "1.json"
+        other = subprocess.Popen(["sleep", "60"], start_new_session=True)  # has the job's number outside the sandbox
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        seen_outside = dict(real, pid=other.pid, child=other.pid)
+        job.write_text(json.dumps(seen_outside))
+        self.assertIn("Stopped job 1", sb.ok("cancel"))
+        self.assertIsNone(other.poll())
+        self.assertRaises(OSError, os.kill, real["child"], 0)
+        self.assertNotIn("RUNNING", sb.ok("resume"))
+        # an older sci in there does not react: say so, and do not call the job stopped
+        job.write_text(json.dumps(seen_outside))
+        wait_done, sci.wait_done = sci.wait_done, lambda *a: False
+        self.addCleanup(setattr, sci, "wait_done", wait_done)
+        self.assertFalse(sci.cancel_job(sci.Repo(sb.root), 1))
+        self.assertIsNone(other.poll())
+        self.assertEqual(json.loads(job.read_text())["state"], "running")
+
     def test_killed_worker_is_reported_as_interrupted(self):
         sb = Sandbox(self)
         go = self._slow_task(sb)
@@ -2098,14 +2122,19 @@ class TestResumeAndHandoff(unittest.TestCase):
     def test_resume_notes_a_newer_installed_sci(self):
         sb = Sandbox(self)
         sb.init()
-        data = Path(tempfile.mkdtemp(prefix="sci-data-"))
-        self.addCleanup(shutil.rmtree, str(data), True)
-        self.assertNotIn("is installed", sb.ok("resume", env={"XDG_DATA_HOME": str(data)}))
-        inst = data / "agent-skills" / "sci" / "scripts" / "sci.py"
-        inst.parent.mkdir(parents=True)
-        inst.write_text('VERSION = "99.0.0"\n')
-        out = sb.ok("resume", env={"XDG_DATA_HOME": str(data)})
-        self.assertIn("note: sci 99.0.0 is installed; this project still runs %s" % sci.VERSION, out)
+        home = Path(tempfile.mkdtemp(prefix="sci-home-"))
+        self.addCleanup(shutil.rmtree, str(home), True)
+        env = {"HOME": str(home), "USERPROFILE": str(home), "XDG_DATA_HOME": str(home / "data"),
+               "CLAUDE_CONFIG_DIR": str(home / "claude")}
+        self.assertNotIn("is installed", sb.ok("resume", env=env))
+        # the sandbox of an agent may hold only one of the first two
+        for n, d in enumerate(("claude/skills", ".agents/skills", "data/agent-skills")):
+            inst = home / d / "sci" / "scripts" / "sci.py"
+            inst.parent.mkdir(parents=True)
+            inst.write_text('VERSION = "99.0.%d"\n' % n)
+            out = sb.ok("resume", env=env)
+            self.assertIn("note: sci 99.0.%d is installed; this project still runs %s" % (n, sci.VERSION), out)
+            self.assertIn("python3 %s init" % inst, out)
 
     def test_handoff_keeps_failed_approaches_across_tasks(self):
         sb = Sandbox(self)
@@ -3043,6 +3072,8 @@ class TestEnablers(unittest.TestCase):
         out = sb.ok("run", "echo hello", "--tail", "5")
         self.assertIn("| hello", out)
         self.assertNotIn("--tail", out.split("Cite it")[0])
+        self.assertIn("| hello", sb.ok("run", "--", "echo", "hello"))
+        self.assertIn("| hello", sb.ok("run", "--", "echo hello", "--tail", "5"))
 
     def test_locking_files_after_lock_none_needs_them_locked(self):
         sb = Sandbox(self)
@@ -3380,6 +3411,24 @@ class TestKeysStayOut(unittest.TestCase):
         sb.ok("task", "start")
         self.assertNotRegex(sb.ok("done"), r"login\.txt|\.env")  # said once
 
+    def test_a_note_that_gets_a_key_later_counts_neither_as_deleted_nor_goes_back(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("notes.txt", "ask Ann for the key\n")
+        sb.ok("task", "add", "one", "--verify", "true", "--scope", ".")
+        sb.ok("task", "start")
+        self.assertIn("notes.txt", sb.git("ls-tree", "-r", "--name-only", "refs/sci/T1/start"))
+        text = "ask Ann for the key\nkey: %s\n" % self.KEY
+        sb.write("notes.txt", text)
+        sb.write("pkg/new.py", "X = 1\n")
+        out = sb.ok("resume") + sb.ok("check")
+        self.assertIn("changed since it began: pkg/new.py\n", out)
+        self.assertNotIn("notes.txt", out)
+        self.assertNotIn("notes.txt", sb.ok("restore", "--to", "start"))
+        self.assertEqual(sb.read("notes.txt"), text)
+        self.assertFalse((sb.root / "pkg/new.py").exists())
+        self.assertNotIn(self.KEY, sb.read(".sci/attempts/T1-attempt1.patch"))
+
 
 class TestForgiving(unittest.TestCase):
     def test_calls_that_agents_really_make(self):
@@ -3399,6 +3448,7 @@ class TestForgiving(unittest.TestCase):
         self.assertIn('.sci/sci run "true"', out)
         self.assertIn("T1 scope: pkg, a.json, b.json", sb.ok("task", "scope", "a.json", "--scope", "b.json"))
         self.assertIn("T1 scope: pkg, a.json, b.json, c", sb.ok("task", "scope", "T1", "c"))
+        self.assertIn("T1 scope: pkg, a.json, b.json, c, **\n", sb.ok("task", "scope", ".", "c,./"))  # the whole project
         self.assertIn("Amended T1: title", sb.ok("task", "amend", "--title", "first", "--reason", "clearer"))
         sb.write("pkg/a.py", "")
         sb.ok("done", "feat: the first one")

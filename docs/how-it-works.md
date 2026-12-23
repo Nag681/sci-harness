@@ -153,6 +153,16 @@ installer with `--uninstall`.
 </details>
 
 <details>
+<summary><b>My agent runs in a sandbox or container. Does it work there?</b></summary>
+
+Yes. Mount the installed folder, `~/.local/share/agent-skills/sci`, where the agent looks for skills, for example at
+`~/.agents/skills/sci` (read-only is enough). An update then reaches the agent while it runs, and `resume` says when a
+project still has an older copy. With the [hooks](#optional-hooks) on, mount it at its own path as well: they start from
+there. The plan is in the project folder, so you can look at it from outside at any time: `.sci/sci status`.
+
+</details>
+
+<details>
 <summary><b>What if a repository I cloned already has a <code>.sci/</code> folder?</b></summary>
 
 sci does not trust it. The plan and the tool in it came from someone else, so the agent is told to start its own

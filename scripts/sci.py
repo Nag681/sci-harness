@@ -446,12 +446,13 @@ def drop_refs(repo, prefix):
 
 
 def tree_changes(repo, a, b, paths=None):
-    """[(status, path)] between two tree-ish ids; status is A, D, M or T (no rename detection)."""
+    """[(status, path)] between two tree-ish ids; status is A, D, M or T (no rename detection). A file that is kept out of
+    snapshots did not change when an earlier one still has it: it got its key later, or an older sci took it in."""
     args = ["diff", "--name-status", "--no-renames", "-z", a, b, "--"] + list(paths or [])
     toks = git(repo.root, args).stdout.split("\0")
     res, i = [], 0
     while i + 1 < len(toks):
-        if toks[i]:
+        if toks[i] and toks[i + 1] not in _KEPT_OUT:
             res.append((toks[i][0], toks[i + 1]))
         i += 2
     return res
@@ -4096,6 +4097,8 @@ def def_patterns(sym):
 
 JOB = {}  # set in the worker: {"n", "repo", "data", "lock"}
 JOB_RUNNING = 3  # exit code of a command whose background job is still running
+OTHER_SANDBOX = ("Job %d (%s) goes on: it runs in another sandbox or container, and nothing there reacted. Stop it from in "
+                 "there: `.sci/sci cancel`.")
 
 
 def jobs_dir(repo):
@@ -4236,7 +4239,7 @@ def start_job(repo, argv, label):
     jd.mkdir(parents=True, exist_ok=True)
     nums = job_numbers(repo)
     for old in nums[:-30]:
-        for ext in ("json", "out", "seen"):
+        for ext in ("json", "out", "seen", "cancel"):
             with contextlib.suppress(OSError):
                 job_path(repo, old, ext).unlink()
     n = (nums[-1] if nums else 0) + 1
@@ -4289,11 +4292,18 @@ def job_worker(n, argv):
             s.reconfigure(line_buffering=True)
     if os.name == "posix":
         signal.signal(signal.SIGTERM, _raise_interrupt)  # `.sci/sci cancel`: stop the command, then exit
-    stop = threading.Event()
+    stop, asked = threading.Event(), job_path(repo, n, "cancel")
 
     def beat():
-        while not stop.wait(5):
-            job_update(beat=time.time())
+        last = time.time()
+        while not stop.wait(1):
+            if os.name == "posix" and asked.exists():  # asked from outside this sandbox, see cancel_job
+                with contextlib.suppress(OSError):
+                    asked.unlink()
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+            if time.time() - last >= 5:
+                last = time.time()
+                job_update(beat=last)
     threading.Thread(target=beat, daemon=True).start()
     rc = 1
     try:
@@ -4329,9 +4339,31 @@ def wait_done(repo, n, secs):
     return False
 
 
+def is_worker(pid, n):
+    """Whether process `pid` is the worker of job `n`. A sandbox or container numbers its processes on its own: seen from
+    outside, the number in the job file can be any other program's."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            words = f.read().decode("utf-8", "replace").split("\0")
+    except OSError:
+        if os.path.exists("/proc/self/cmdline"):
+            return False
+        try:  # macOS
+            words = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=10).stdout.split()
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+    return "_job" in words and str(n) in words
+
+
 def cancel_job(repo, n):
+    """Stop job `n`. False if it goes on because it runs in a sandbox where nothing reacted."""
     j = read_job(repo, n) or {}
     pids = [int(x) for x in (j.get("pid"), j.get("child")) if x]
+    if os.name == "posix" and pids and not is_worker(pids[0], n):
+        with contextlib.suppress(OSError):
+            job_path(repo, n, "cancel").touch()  # its worker looks for this file
+        return wait_done(repo, n, 10)
     if os.name == "posix":
         if j.get("pid"):
             with contextlib.suppress(OSError):
@@ -4350,6 +4382,7 @@ def cancel_job(repo, n):
     if j.get("state") != "done":
         j.update(state="done", rc=130, cancelled=True)
         write_job(repo, n, j)
+    return True
 
 
 def job_seen(repo, n):
@@ -4426,8 +4459,8 @@ def follow_job(repo, n, secs):
                 return JOB_RUNNING
             time.sleep(min(max((time.time() - began) / 20, 0.02), 0.5))  # at most 5% late
     except KeyboardInterrupt:
-        cancel_job(repo, n)
-        print("Interrupted: stopped background job %d." % n)
+        print("Interrupted: stopped background job %d." % n if cancel_job(repo, n) else
+              OTHER_SANDBOX % (n, (read_job(repo, n) or {}).get("label") or "?"))
         return 130
 
 
@@ -4481,7 +4514,9 @@ def cmd_cancel(args):
     if not j:
         print("No background job is running.")
         return 0
-    cancel_job(repo, j["n"])
+    if not cancel_job(repo, j["n"]):
+        print(OTHER_SANDBOX % (j["n"], j.get("label") or "?"))
+        return 1
     print("Stopped job %d (%s). Its partial output: .sci/sci wait %d" % (j["n"], j.get("label") or "?", j["n"]))
     return 0
 
@@ -4787,17 +4822,20 @@ def cmd_init(args):
 
 
 def installed_newer():
-    """(installed version, this version, installed sci.py) when the installed skill is newer than this copy."""
-    src = (Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "agent-skills" / "sci"
-           / "scripts" / "sci.py")
-    try:
-        with open(str(src), encoding="utf-8", errors="replace") as f:
-            m = re.search(r'(?m)^VERSION = "(\d+(?:\.\d+)*)"', f.read(8192))
-        if not m or src.resolve() == Path(__file__).resolve():
-            return None
-    except OSError:
-        return None
-    return (m.group(1), VERSION, str(src)) if version_key(m.group(1)) > version_key(VERSION) else None
+    """(installed version, this version, installed sci.py) when the installed skill is newer than this copy. The sandbox of
+    an agent may hold only the skills folder that the agent reads."""
+    home, new = Path.home(), None
+    for d in (Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "agent-skills",
+              home / ".agents" / "skills", Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "skills"):
+        src = d / "sci" / "scripts" / "sci.py"
+        try:
+            with open(str(src), encoding="utf-8", errors="replace") as f:
+                m = re.search(r'(?m)^VERSION = "(\d+(?:\.\d+)*)"', f.read(8192))
+        except OSError:
+            continue
+        if m and version_key(m.group(1)) > version_key(new[0] if new else VERSION):
+            new = (m.group(1), VERSION, str(src))
+    return new
 
 
 def remove_leftovers(repo):
@@ -5420,10 +5458,12 @@ def cmd_task_amend(args):
 
 
 def split_scope(items):
-    """Scope globs from repeated or comma-separated arguments (`--scope a.py,b.py` is two entries)."""
+    """Scope globs from repeated or comma-separated arguments (`--scope a.py,b.py` is two entries); `.` is everything."""
     out = []
-    for s in items or []:
-        out += [x.strip() for x in s.split(",") if x.strip() and x.strip() not in out]
+    for x in (x.strip() for s in items or [] for x in s.split(",")):
+        x = "**" if x in (".", "./", "/") else x
+        if x and x not in out:
+            out.append(x)
     return out
 
 
@@ -8351,6 +8391,8 @@ def split_run_options(args):
     """`.sci/sci run "python3 probe.py" --tail 20`: options after a quoted command are sci's, not the command's
     (argparse hands everything after the command to it)."""
     words = list(args.command or [])
+    if words[:1] == ["--"]:
+        words = args.command = words[1:]
     if len(words) < 2 or not any(ch.isspace() for ch in words[0]):
         return
     keep, i = [words[0]], 1

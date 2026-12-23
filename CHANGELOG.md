@@ -69,6 +69,12 @@ were reproduced on 3.4.2 first, and each has a test.
 - Codex 0.129 and newer skips hooks that the human has not trusted, without a word in `codex exec`. The installer,
   `--status` and the guide now say how to trust them (`/hooks` in Codex).
 - The result of a command that asks a server (a URL in it) was reused as if only the code mattered.
+- Agents in a sandbox or container (bwrap, Docker) that have the skill's folder mounted: an update left them with an empty
+  folder until their next start, because the installer put a new folder in its place. It now replaces the files inside.
+  `resume` finds a newer sci there, too, where only the agent's own skills folder exists.
+- `cancel`, typed outside the sandbox a job runs in, called the job stopped while it went on, and could end an unrelated
+  program: a sandbox numbers its processes on its own. The job is now asked to stop itself.
+- `--scope .` matched no file. It is the whole project now. `run -- <command>` works.
 
 ### Changed
 - Faster. A command such as `now` takes 60 ms instead of 95, a `check` after an edit 0.24 s instead of 0.34, and 0.57 s

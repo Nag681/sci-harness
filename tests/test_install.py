@@ -255,6 +255,24 @@ class TestInstall(unittest.TestCase):
         self.assertTrue(any(b.startswith("antigravity-plugin-") for b in backups))
         self.assertTrue((old_plugin / MARK).is_file())
 
+    @unittest.skipIf(WINDOWS, "a mounted folder")
+    def test_update_keeps_the_folder_that_a_sandbox_has_mounted(self):
+        h = Home(self, agents=("pi",))
+        h.run()
+        installed = h.p(".local/share/agent-skills/" + NAME)
+        (installed / "SKILL.md").write_text("an older version")
+        (installed / "old" / "deep").mkdir(parents=True)
+        (installed / "old" / "deep" / "gone.md").write_text("no longer part of the skill")
+        mounted = os.open(str(installed), os.O_RDONLY)  # like a mount, it stays with the folder and not with its name
+        self.addCleanup(os.close, mounted)
+        h.run()
+        self.assertIn("SKILL.md", os.listdir(mounted))
+        self.assertEqual(sorted(os.listdir(mounted)), sorted(os.listdir(str(installed))))
+        self.assertFalse((installed / "old").exists())
+        self.assertEqual((installed / "SKILL.md").read_bytes(), (INSTALL.parent / "SKILL.md").read_bytes())
+        self.assertEqual([p.name for p in installed.parent.iterdir()], [NAME])  # nothing is left beside it
+        self.assertEqual([p for p in installed.rglob("*.new-sci")], [])
+
     def test_moves_an_install_under_the_old_name(self):
         h = Home(self)
         old = "software-engineer"
