@@ -746,7 +746,7 @@ class TestLoop(unittest.TestCase):
         sb.write("pkg/helper.py", "X = 1\n")
         sb.write("demo.py", sb.read("demo.py") + "# the human's edit\n")
         out = sb.ok("restore")
-        self.assertIn("green state", out)
+        self.assertIn("Restored 1 file(s) to the last PASS of T1: pkg/core.py", out)
         self.assertEqual(sb.read("pkg/core.py"), green)
         self.assertIn("Left alone, because they are outside this task's scope: demo.py, pkg/helper.py. Yours too? "
                       ".sci/sci restore --all", out)
@@ -757,15 +757,91 @@ class TestLoop(unittest.TestCase):
         patches = list((sb.root / ".sci" / "attempts").glob("T1-attempt1.patch"))
         self.assertTrue(patches)
         self.assertIn("0.25 * dt", patches[0].read_text())
-        self.assertIn("helper.py", patches[0].read_text())
+        self.assertNotIn("helper.py", patches[0].read_text())  # each patch holds what that restore undid
+        self.assertIn("helper.py", (sb.root / ".sci/attempts/T1-attempt2.patch").read_text())
         self.assertIn("T1/attempt-1", sb.git("for-each-ref", "refs/sci/"))
+
+    def test_restore_leaves_alone_what_is_not_the_tasks(self):
+        """The human's notes, logs and backup copies stay, also when git does not track them."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("notes.txt", "idea 1\n")
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2()
+        sb.write("notes.txt", "idea 1\nidea 2\n")
+        sb.write("run.log", "x\n")
+        sb.write("core.py.bak", "x\n")
+        out = sb.ok("restore")
+        self.assertIn("Restored 1 file(s) to the start of T1: pkg/core.py", out)
+        self.assertIn("Left alone, because they are outside this task's scope: core.py.bak, notes.txt, run.log", out)
+        self.assertEqual(sb.read("notes.txt"), "idea 1\nidea 2\n")
+        self.assertTrue((sb.root / "run.log").exists() and (sb.root / "core.py.bak").exists())
+
+    def test_the_saved_patch_of_a_partial_restore_applies(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "t", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py", "--scope", "pkg/two.py")
+        sb.ok("task", "start")
+        core = sb.read("pkg/core.py")
+        sb.write("pkg/core.py", core + "# one\n")
+        sb.write("pkg/two.py", "X = 2\n")
+        sb.write("demo.py", sb.read("demo.py") + "# elsewhere\n")
+        for args, gone in ((("--paths", "pkg/two.py"), "pkg/two.py"), ((), "pkg/core.py")):
+            before = {p: sb.read(p) for p in ("pkg/core.py", "pkg/two.py", "demo.py")}
+            out = sb.ok("restore", *args)
+            self.assertIn(gone, out)
+            sb.git("apply", re.search(r"git apply (\S+)\)", out).group(1))
+            self.assertEqual({p: sb.read(p) for p in before}, before)
+
+    def test_an_edit_outside_the_scope_can_be_undone_after_a_pass(self):
+        """A PASS saves it in the restore point, so `restore --paths` found nothing to do, and `done` kept refusing."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "t", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        demo, core = sb.read("demo.py"), sb.read("pkg/core.py") + "\n\ndef two():\n    return 2\n"
+        sb.write("demo.py", demo + "X = 1\n")
+        sb.write("pkg/core.py", core)
+        out = sb.ok("check")
+        self.assertIn("OUT OF SCOPE: demo.py. Your mistake? `.sci/sci restore --paths demo.py`. Needed for T1? "
+                      "`.sci/sci task scope demo.py`. Not your edit? Leave it.", out)
+        rc, out = sb.sci("done", "-m", "feat: two")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("DO: Your mistake? `.sci/sci restore --paths demo.py`, then `.sci/sci done`.", out)
+        out = sb.ok("restore", "--paths", "pkg/core.py")
+        self.assertIn("Nothing to restore: files already match the last PASS of T1 for those paths.\nTo undo all that T1 "
+                      "changed in them: .sci/sci restore --to start --paths pkg/core.py", out)
+        sb.write("pkg/core.py", core + "# more\n")
+        out = sb.ok("restore", "--paths", "demo.py", "pkg/core.py")
+        self.assertIn("Restored 1 file(s) to the last PASS of T1: pkg/core.py", out)
+        self.assertIn("Restored 1 file(s) to how they were before T1: demo.py", out)
+        self.assertEqual((sb.read("demo.py"), sb.read("pkg/core.py")), (demo, core))
+        sb.ok("done", "-m", "feat: two")
+
+    def test_a_log_file_blocks_no_commit(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "t", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef two():\n    return 2\n")
+        sb.write("run.log", "x\n")
+        self.assertNotIn("OUT OF SCOPE", sb.ok("check"))
+        sb.write("pkg/helper.py", "X = 1\n")  # but a source file may be needed
+        rc, out = sb.sci("done", "-m", "feat: two")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED: Untracked files created during T1 are not in its scope: pkg/helper.py\nDO: Needed? "
+                      "`.sci/sci task scope pkg/helper.py`, then `.sci/sci done`.", out)
+        os.remove(str(sb.root / "pkg/helper.py"))
+        sb.ok("done", "-m", "feat: two")
+        self.assertEqual(sb.git("status", "--porcelain").strip(), "?? run.log")
 
     def test_timeout_kills_process_group(self):
         sb = Sandbox(self)
         sb.init()
         sb.ok("config", "set", "check_timeout", "2")
         marker = sb.root / "child_alive"
-        sb.ok("task", "add", "slow", "--verify", "(sleep 8; touch %s) & sleep 30" % shq(marker),
+        sb.ok("task", "add", "slow", "--verify", "(while :; do echo x >> %s; sleep 0.2; done) & sleep 30" % shq(marker),
               "--scope", "x")
         sb.ok("task", "start")
         t0 = time.time()
@@ -773,8 +849,10 @@ class TestLoop(unittest.TestCase):
         self.assertLess(time.time() - t0, 20)
         self.assertEqual(rc, 1)
         self.assertIn("TIMED OUT", out)
-        time.sleep(7)
-        self.assertFalse(marker.exists(), "background child survived the timeout")
+        ticks = marker.stat().st_size
+        self.assertGreater(ticks, 0)
+        time.sleep(1.5)
+        self.assertEqual(marker.stat().st_size, ticks, "background child survived the timeout")
 
     def test_run_puts_repo_on_pythonpath(self):
         sb = Sandbox(self)
@@ -919,6 +997,21 @@ class TestGoldenAndBaseline(unittest.TestCase):
             self.assertNotIn("uncommitted changes", out)
             sb.ok("verify")
             sb.ok("done", "-m", "feat: rk2 and corrected euler")
+
+    def test_a_golden_whose_command_fails_is_not_called_changed(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ)
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.write_rk2()
+        sb.ok("check")
+        sb.write("demo.py", "def broken(:\n")
+        rc, out = sb.sci("done", "-m", "feat: rk2")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEXT: The command of golden euler fails, so there are no numbers to compare; its output says why. Fix "
+                      "the code, then `.sci/sci check`", out)
 
     def test_golden_refuses_nondeterministic_output(self):
         sb = Sandbox(self)
@@ -1549,6 +1642,58 @@ class TestBackground(unittest.TestCase):
         out = sb.ok("check")
         self.assertNotIn("FILES EDITED", out)
         self.assertTrue(sb.state()["tasks"][0]["last_check"]["ok"])
+
+    def test_a_check_that_rewrites_a_tracked_file_is_no_dead_end(self):
+        """An agent that does what NEXT says gets out of it, whatever the check writes."""
+        def start(text):
+            sb = Sandbox(self)
+            sb.init()
+            sb.write("results.csv", "0\n")
+            sb.git("add", "-A")
+            sb.git("commit", "-q", "-m", "results")
+            sb.ok("task", "add", "t", "--verify", "%s -c \"import time, pkg.core; open('results.csv', 'w').write(%s)\""
+                  % (PYQ, text), "--scope", "pkg/core.py")
+            sb.ok("task", "start")
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef two():\n    return 2\n")
+            rc, out = sb.sci("done", "-m", "feat: two")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NEXT: results.csv changed while the command ran, so that run does not count. Run "
+                          "`.sci/sci check` again", out)
+            return sb
+        sb = start("repr(time.time_ns())")  # different on every run
+        rc, out = sb.sci("check")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEXT: results.csv changed during the last 2 runs, so none of them counts. If you did not edit it, "
+                      "the command itself writes it: `.sci/sci config add ignore_globs results.csv`", out)
+        self.assertNotIn("Revert unless needed", out)
+        self.assertEqual(sb.state()["tasks"][0]["strikes"], 0)
+        sb.ok("config", "add", "ignore_globs", "results.csv")
+        self.assertIn("NEXT: Run `.sci/sci check` again.", sb.sci("task", "show")[1] + sb.ok("resume"))
+        self.assertIn("NEXT: Check passes.", sb.ok("check"))
+        sb.ok("done", "-m", "feat: two")
+        self.assertEqual(sb.git("show", "HEAD:results.csv"), "0\n")  # still there, as it was
+        self.assertIn("def two", sb.git("show", "HEAD:pkg/core.py"))
+        sb = start("'new'")  # settles after one run
+        self.assertIn("OUT OF SCOPE: results.csv, changed while a check ran. If the check writes it:", sb.ok("check"))
+        rc, out = sb.sci("done", "-m", "feat: two")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED: Changes outside T1's scope: results.csv, changed while a check ran.", out)
+        sb.ok("task", "scope", "results.csv")
+        sb.ok("done", "-m", "feat: two")
+        self.assertEqual(sb.git("show", "HEAD:results.csv"), "new")
+
+    def test_a_command_that_rewrites_code_is_to_be_changed_not_ignored(self):
+        cfg = dict(sci.DEFAULT_CONFIG)
+        for path, ignore in (("src/gen.rs", False), ("tests/data.csv", False), ("Cargo.lock", False), ("out/run.log", True)):
+            t = {"id": "T1"}
+            self.assertIsNone(sci.rewrote_next(t, cfg))
+            sci.note_rewrote(t, [path])
+            self.assertIn("Run `.sci/sci check` again, and edit nothing", sci.rewrote_next(t, cfg))
+            sci.note_rewrote(t, [])
+            self.assertIsNone(sci.rewrote_next(t, cfg))  # it settled
+            sci.note_rewrote(t, [path])
+            sci.note_rewrote(t, [path])
+            self.assertIn("ignore_globs " + path if ignore else "`.sci/sci task amend T1 --verify", sci.rewrote_next(t, cfg))
 
     def test_cancel_stops_a_running_job(self):
         sb = Sandbox(self)
@@ -2701,6 +2846,45 @@ class TestSettledByTheHuman(unittest.TestCase):
         self.assertNotIn("NEEDS YOUR REVIEW", out)
         self.assertRegex(out, r"Marked as reviewed earlier \(last .*\):\n- \[suite\] -: test_cmd changed from")
 
+    def test_locked_tests_and_goldens_outlive_the_loss_of_the_sci_folder(self):
+        """`git clean -fdx` or a hasty `rm -rf` takes .sci/ away; the plan comes back, and so must what guards it."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ)
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write_rk2()
+        locked = sb.read("tests/test_rk2.py")
+        shutil.rmtree(str(sb.root / ".sci"))
+        p = subprocess.run([sys.executable, str(SCI), "resume"], cwd=str(sb.root), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, encoding="utf-8")
+        self.assertIn("ACTIVE T1", p.stdout)
+        sb.write("tests/test_rk2.py", locked + "# changed\n")
+        self.assertIn("Restored locked content: tests/test_rk2.py", sb.ok("restore", "--paths", "tests/test_rk2.py"))
+        self.assertEqual(sb.read("tests/test_rk2.py"), locked)
+        out = sb.ok("done", "-m", "feat: rk2")
+        self.assertIn("WARNING: .sci/golden/euler.json was deleted outside sci, so sci put the recorded numbers back.", out)
+
+    def test_a_lost_golden_says_how_to_record_it_again(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("golden", "add", "euler", "--cmd", "%s demo.py" % PYQ, "--rtol", "1e-6")
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.write_rk2()
+        for p in (".sci/golden", ".sci/protected", ".git/sci-backup/protected"):  # recorded by an older version: no copy
+            shutil.rmtree(str(sb.root / p))
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertIn('NEXT: The reference file of golden euler is lost. Record it again, on code that you trust: `.sci/sci '
+                      'golden update euler --reason "its file was lost"`', out)
+        self.assertIn("rtol=1e-06", sb.ok("golden", "update", "euler", "--reason", "its file was lost"))
+        sb.ok("done", "-m", "feat: rk2")
+
     def test_the_numbers_of_a_golden_change_only_through_sci(self):
         sb = Sandbox(self)
         sb.init()
@@ -3263,6 +3447,40 @@ class TestEmptyChecks(unittest.TestCase):
         self.assertEqual(sb.state()["tasks"][0]["red"], False)
         rc, out = sb.sci("verify")
         self.assertEqual((rc, sb.state()["tasks"][0]["strikes"]), (1, 0), out)
+
+    def test_a_runner_that_finds_no_test_is_not_a_failing_test(self):
+        """Many runners exit with an error then. It is a wrong name or a missing test, not code to fix."""
+        def none(out, failing=()):
+            lines = out.split("\n")
+            return (any(sci.NO_TESTS_RE.search(x.strip()) for x in lines) and not sci.failure_count(lines)
+                    and not (sci.tests_ran(lines) or [0])[0])
+        for out in ("ERROR: file or directory not found: tests/test_x.py\n\n\nno tests ran in 0.00s",
+                    "============================ no tests ran in 0.01s =============================",
+                    "\n1 deselected in 0.00s", "============================ 1 deselected in 0.01s =============================",
+                    "Ran 0 tests in 0.000s\n\nNO TESTS RAN",
+                    "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0",
+                    "No test files found, exiting with code 1\n\nfilter: src/missing.test.mjs",
+                    "Error: No test files found: \"src/missing.js\"", "Could not find '/w/src/missing.test.cjs'",
+                    "error: no test target named `missing` in default-run packages", "error: no tests to run"):
+            self.assertTrue(none(out), out)
+        for out in ("ERROR tests/test_b.py\n!!! Interrupted: 1 error during collection !!!\n1 error in 0.03s",
+                    "ImportError: Failed to import test module: test_missing\nRan 1 test in 0.000s\n\nFAILED (errors=1)",
+                    "error: package ID specification `x` did not match any packages",
+                    "error[E0425]: cannot find function `two` in this scope", "bash: pytest: command not found",
+                    "1 failed, 2 deselected in 0.01s"):
+            self.assertFalse(none(out), out)
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "two", "--verify", "%s tests.test_core -q -k nothing_like_this" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.ok("lock", "tests/test_core.py")
+        for _ in range(4):  # exit 5 since Python 3.12, exit 0 before
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "# more\n")
+            rc, out = sb.sci("check")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NO TEST RAN", out)
+            self.assertIn("NEXT: No test ran, so nothing was checked.", out)
+        self.assertEqual(sb.state()["tasks"][0]["strikes"], 0)
 
     def test_a_test_that_silently_stops_running_is_reported(self):
         sb = Sandbox(self)

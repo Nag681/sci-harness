@@ -1097,6 +1097,11 @@ RAN_RES = [
 NODE_RAN_RE = re.compile(r"^[ℹ#] (?:pass|fail) (\d+)$")
 NODE_FILE_PASS_RE = re.compile(r"^(?:✔|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \([\d.]+m?s\))?$")
 LEFT_OUT_RE = re.compile(r"(\d+) (?:filtered out|skipped|ignored|deselected)\b")
+# What runners print when they found no test at all and exit with an error for it: pytest, unittest (Python 3.12+), jest,
+# vitest, mocha, cargo, nextest, node, ctest, phpunit, Maven, Gradle.
+NO_TESTS_RE = re.compile(r"^(?:=+ )?(?:no tests ran in |\d+ deselected in )|^NO TESTS RAN|^(?:Error: )?No test(?: files|s)? found\b|"
+                         r"^error: no tests? (?:to run|target named )|^Could not find '.*'$|^No tests were found!!!|"
+                         r"^No tests executed!|No tests (?:matching pattern .* )?were executed!|No tests found for given includes")
 
 
 def tests_ran(lines, cmd=""):
@@ -1138,7 +1143,7 @@ class Run(object):
         self.ok = (rc == 0 and not timed_out)
         self.lines = lines
         self.ran = tests_ran(lines, cmd)
-        self.empty = False  # a task's check that exited 0 although no test ran (set by run_cmd)
+        self.empty = False  # a task's check during which no test ran, whatever its exit code (set by run_cmd)
         self.hidden = 0     # failed tests its output reports although it exited 0 (set by run_cmd)
         self.failing = extract_failures(lines)
         self.summary = extract_summary(lines)
@@ -1421,6 +1426,8 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
     r = Run(n, cmd, rc, secs, log, timed_out, read_log_lines(log))
     if r.ok and r.ran and r.ran[0] == 0 and kind in ("check", "verify"):
         r.ok, r.empty = False, True
+    elif kind in ("check", "verify") and not r.ok and not timed_out and not (r.ran and r.ran[0]) and not r.failing:
+        r.empty = any(NO_TESTS_RE.search(ln.strip()) for ln in r.lines[1:]) and not failure_count(r.lines)
     elif r.ok and judged and failure_count(r.lines):
         r.ok, r.hidden = False, failure_count(r.lines)
     return r
@@ -1428,9 +1435,10 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
 
 def empty_text(r):
     left = " (%d filtered out or skipped)" % r.ran[1] if r.ran and r.ran[1] else ""
-    return ("NO TEST RAN: the command exited 0, but its test runner ran 0 tests%s, so it proves nothing. Write the "
+    return ("NO TEST RAN: %s ran 0 tests%s, so it proves nothing. Write the "
             "test it names, or correct the name (.sci/sci task amend <ID> --verify \"...\" --reason \"...\"). In Rust, "
-            "tests in a file that no `mod` line declares are never compiled." % left)
+            "tests in a file that no `mod` line declares are never compiled."
+            % ("the test runner" if r.rc else "the command exited 0, but its test runner", left))
 
 
 def report_run(repo, cfg, r, label, quiet_pass=False):
@@ -2121,7 +2129,9 @@ def guarded_version(st, t, path):
 
 
 def protected_copy_path(repo, sha):
-    return repo.dir / "protected" / sha
+    """The saved copy of a locked test or a golden. The one in the git directory outlives the loss of .sci/."""
+    p, kept = repo.dir / "protected" / sha, repo.backup_dir / "protected" / sha
+    return kept if not p.exists() and kept.exists() else p
 
 
 def viol(kind, path=None, detail="", task=None):
@@ -2272,6 +2282,38 @@ def tree_entries(repo, tree):
         if sep and len(parts) >= 4:
             files[path] = (parts[0], parts[2], int(parts[3]) if parts[3].isdigit() else 0)
     return files
+
+
+def tree_with(repo, tree, entries):
+    """Id of a tree like `tree` in which `entries` ({path: (mode, blob id, ...), or None: no such file}) replace what is
+    there."""
+    if not entries:
+        return tree
+    env = dict(os.environ, GIT_INDEX_FILE=str(repo.backup_dir / ("snap.%d.index-tree" % os.getpid())))
+    try:
+        git(repo.root, ["read-tree", tree], env=env)
+        git(repo.root, ["update-index", "-z", "--index-info"], env=env, input="".join(
+            "%s %s\t%s\0" % (e[0] if e else "0", e[1] if e else "0" * len(tree), p)
+            for p, e in sorted(entries.items(), key=lambda x: (bool(x[1]), x[0]))))  # first out, then in: `x` for `x/y`
+        return git(repo.root, ["write-tree"], env=env).stdout.strip()
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(env["GIT_INDEX_FILE"])
+
+
+def write_files(repo, tree, paths, gone=()):
+    """Bring `paths` in the working tree to their version in `tree`, and delete `gone` and the folders this empties."""
+    for chunk in chunked(list(paths), 150):
+        git(repo.root, ["--literal-pathspecs", "restore", "--source=%s" % tree, "--worktree", "--"] + chunk)
+    for p in gone:
+        fp = repo.root / p
+        with contextlib.suppress(OSError):
+            fp.unlink()
+        d = fp.parent
+        while d != repo.root and d.is_dir() and not any(d.iterdir()):
+            with contextlib.suppress(OSError):
+                d.rmdir()
+            d = d.parent
 
 
 def cat_blobs(repo, shas):
@@ -3412,6 +3454,8 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                     "small `.sci/sci run` experiment, then `.sci/sci hyp refute|confirm H<n> \"<evidence>\"`." % t["id"])
         if st.get("violations"):
             return "Guard violation: %s. %s" % (trunc(fmt_viol(st["violations"][0]), 140), guard_fix_hint(st["violations"]))
+        if rewrote_next(t, cfg):
+            return rewrote_next(t, cfg)
         lc = t.get("last_check")
         if lc and lc.get("empty"):
             return ("No test ran, so nothing was checked. Write the test that the verify command names, or correct the "
@@ -3432,6 +3476,12 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                     "acceptance tests: `.sci/sci lock`, then implement in small steps.")
         if lc is None or not lc.get("ok"):
             g = p["name"] if p and p["kind"] == "golden" else None
+            if g and (st["goldens"].get(g, {}).get("last") or {}).get("lost"):
+                return ("The reference file of golden %s is lost. Record it again, on code that you trust: `.sci/sci golden "
+                        "update %s --reason \"its file was lost\"`, then `.sci/sci verify`." % (g, g))
+            if g and (st["goldens"].get(g, {}).get("last") or {}).get("crashed"):
+                return ("The command of golden %s fails, so there are no numbers to compare; its output says why. Fix the code, "
+                        "then `.sci/sci check`: it reruns the golden. Strike %d/3." % (g, t.get("strikes", 0)))
             if g and g in st["goldens"] and not (st["goldens"][g].get("last") or {}).get("ok"):
                 return ('Golden %s changed. Not intended: fix the code, then `.sci/sci check` (it reruns the golden). '
                         'Intended (bug fix, better method): `.sci/sci golden update %s --reason "..."`, then '
@@ -3748,9 +3798,11 @@ def undo_golden_edit(store, name):
     p, sha = golden_path(store.repo, name), (store.st["goldens"].get(name) or {}).get("sha")
     if not sha or file_sha(p) == sha or not protected_copy_path(store.repo, sha).exists():
         return []
+    gone = not p.exists()
+    p.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(str(protected_copy_path(store.repo, sha)), str(p))
-    return ["WARNING: .sci/golden/%s.json was edited outside sci, so sci put the recorded numbers back. To change them: "
-            ".sci/sci golden update %s --reason \"...\"" % (name, name)]
+    return ["WARNING: .sci/golden/%s.json was %s outside sci, so sci put the recorded numbers back. To change them: "
+            ".sci/sci golden update %s --reason \"...\"" % (name, "deleted" if gone else "edited", name)]
 
 
 def save_golden(repo, name, rec):
@@ -3780,12 +3832,12 @@ def golden_check_one(store, name, label_prefix="golden", timeout=None):
             ref = json.load(f)
     except (OSError, ValueError):
         return False, ["FAIL %s %s: reference file .sci/golden/%s.json is missing or corrupt" % (
-            label_prefix, name, name)], {"ok": False, "t": now_iso()}, 0.0
+            label_prefix, name, name)], {"ok": False, "t": now_iso(), "lost": True}, 0.0
     limit = int(ref.get("timeout") or cfg["verify_timeout"])
     r = run_cmd(store, ref["cmd"], "golden-" + name, None, min(limit, timeout or limit))
     if not r.ok:
         return (False, note + report_run(repo, cfg, r, "%s %s (command failed)" % (label_prefix, name)),
-                {"ok": False, "t": now_iso(), "timed_out": r.timed_out}, r.secs)
+                {"ok": False, "t": now_iso(), "timed_out": r.timed_out, "crashed": True}, r.secs)
     vals = parse_numbers(r.lines[1:], ref.get("filter"))
     refv = [float(v) for v in ref["values"]]
     ok, msg, bad = compare_numbers(refv, vals, float(ref["rtol"]), float(ref["atol"]))
@@ -5459,17 +5511,19 @@ def cmd_unlock(args):
 
 
 def store_protected_text(repo, text):
-    dst = protected_copy_path(repo, sha256_text(text))
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(dst, text, sync=False)
+    for d in (repo.dir, repo.backup_dir):
+        dst = d / "protected" / sha256_text(text)
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(dst, text, sync=False)
 
 
 def store_protected_copy(repo, src, sha):
-    dst = protected_copy_path(repo, sha)
-    if not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(str(src), str(dst))
+    for d in (repo.dir, repo.backup_dir):
+        dst = d / "protected" / sha
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(src), str(dst))
 
 
 def build_needed(store, cur_tree):
@@ -5557,15 +5611,38 @@ COMPANION_RE = re.compile(r"(?:^|/)(?:Cargo\.lock|package-lock\.json|npm-shrinkw
                           r"Gemfile\.lock|composer\.lock|flake\.lock|\.gitignore|\.gitattributes)$")
 
 
+# What programs leave behind. Untracked and outside the scope, such a file is no part of a task: `done` leaves it out.
+LEFTOVER_RE = re.compile(r"\.(?:log|tmp|pid|bak|orig|rej|sw[op])$|~$|(?:^|/)(?:nohup\.out|a\.out|\.DS_Store|Thumbs\.db)$")
+
+
+def not_of_task(store, t, paths):
+    """Those of `paths` that are outside the task's scope: neither its files, nor tests or companion files."""
+    return [p for p in paths if t["scope"] and not is_test(p, store.cfg) and not match_any(p, t["scope"])
+            and not COMPANION_RE.search(p)]
+
+
 def out_of_scope(store, t, paths):
-    """The changed `paths` that are outside the task's scope and still end up in its commit: no tests, documents or
-    companion files, and no untracked file that was there before the task (the human's notes, a log)."""
-    if not t["scope"]:
-        return []
-    cfg, before = store.cfg, set(t.get("preexisting_untracked") or [])
-    left = [p for p in paths if not is_test(p, cfg) and not match_any(p, t["scope"]) and not COMPANION_RE.search(p)]
-    tracked = tracked_set(store.repo) if before and left else set()
-    return [p for p in left if p not in before or p in tracked]
+    """The changed `paths` that are outside the task's scope and still end up in its commit: no untracked file that was
+    there before the task (the human's notes), and no untracked log."""
+    left, before = not_of_task(store, t, paths), set(t.get("preexisting_untracked") or [])
+    maybe = set(p for p in left if p in before or LEFTOVER_RE.search(p))
+    tracked = tracked_set(store.repo) if maybe else set()
+    return [p for p in left if p not in maybe or p in tracked]
+
+
+WROTE_FIX = ("If the check writes it: `.sci/sci task scope %(f)s` when it belongs to this change, otherwise "
+             "`.sci/sci config add ignore_globs %(f)s`. If you edited it by mistake: `.sci/sci restore --paths %(f)s`.")
+
+
+def paths_arg(paths):
+    """The paths as arguments of a command, ready to copy; a placeholder when there are many."""
+    return " ".join(shlex.quote(p) for p in paths) if len(paths) <= 6 else "<file>"
+
+
+def check_wrote(t, paths):
+    """Those of `paths` that changed while a check of this task ran: probably its output, so reverting them would
+    not last. Source code is left out: more likely somebody edited it meanwhile."""
+    return [p for p in paths if p in (t.get("rewrote") or {}) and not SRC_EXT_RE.search(p)]
 
 
 def scope_warnings(store, t, cur_tree):
@@ -5582,9 +5659,13 @@ def scope_warnings(store, t, cur_tree):
         w.append("DIFF LARGE: %d changed lines in %d files. If part of it works on its own, finish that first "
                  "(`.sci/sci done`) and put the rest into a new task." % (total, len(ns)))
     outside = [p for p in out_of_scope(store, t, list(ns)) if not is_doc(p, cfg)]
-    if outside:
-        w.append("OUT OF SCOPE: %s. Revert unless needed (`.sci/sci restore --paths <file>`); if truly needed, "
-                 "`.sci/sci task scope <glob>`." % ", ".join(outside[:6]))
+    wrote = check_wrote(t, outside)
+    rest = [p for p in outside if p not in wrote]
+    if rest:
+        w.append("OUT OF SCOPE: %s. Your mistake? `.sci/sci restore --paths %s`. Needed for %s? `.sci/sci task scope %s`. "
+                 "Not your edit? Leave it." % (", ".join(rest[:6]), paths_arg(rest), t["id"], paths_arg(rest)))
+    if wrote:
+        w.append("OUT OF SCOPE: %s, changed while a check ran. %s" % (", ".join(wrote[:6]), WROTE_FIX % {"f": paths_arg(wrote)}))
     new_rs = [p for p in ns if p.endswith(".rs")]
     t["uncompiled"] = uncompiled_modules(
         repo, [p for s_, p in tree_changes(repo, t["start_tree"], cur_tree) if s_ == "A"]) if new_rs else []
@@ -5728,10 +5809,36 @@ def unignore_scoped(store, t):
     return lines
 
 
-def edited_text(what, paths):
-    return ("FILES EDITED WHILE %s RAN: %s. Its result does not count. Run it again and do not edit files until it "
-            "finishes. (If the command itself rewrites them: `.sci/sci config add ignore_globs <glob>`.)"
-            % (what, ", ".join(paths[:6])))
+def edited_text(what, paths, t=None):
+    text = "FILES EDITED WHILE %s RAN: %s. Its result does not count." % (what, ", ".join(paths[:6]))
+    return text if t else text + (" Run it again and do not edit files until it finishes. (If the command itself "
+                                  "rewrites them: `.sci/sci config add ignore_globs <glob>`.)")  # with a task, NEXT says it
+
+
+def note_rewrote(t, edited):
+    """Count for each tracked file in how many runs in a row it changed: a formatter or a lock file settles after
+    one run, a report with a timestamp never does."""
+    seen = t.get("rewrote") or {}
+    t["rewrote"] = dict([(p, 0) for p in seen][-20:] + [(p, int(seen.get(p) or 0) + 1) for p in edited[:20]])
+
+
+def rewrote_next(t, cfg):
+    """The next step when tracked files changed during the last run, so that it does not count; None if none did."""
+    runs = t.get("rewrote") or {}
+    now = [p for p in runs if runs[p]]
+    left = [p for p in now if not match_any(p, cfg.get("ignore_globs") or [])]
+    if not left:
+        return "Run `.sci/sci check` again." if now else None
+    again = [p for p in left if runs[p] > 1]
+    if not again:
+        return ("%s changed while the command ran, so that run does not count. Run `.sci/sci check` again, and edit nothing "
+                "until it has finished." % ", ".join(left[:3]))
+    if any(SRC_EXT_RE.search(p) or is_test(p, cfg) or COMPANION_RE.search(p) for p in again):
+        fix = "take that part out of it (`.sci/sci task amend %s --verify \"...\" --reason \"...\"`)" % t["id"]
+    else:
+        fix = "`.sci/sci config add ignore_globs %s`" % shlex.quote(",".join(again))
+    return ("%s changed during the last %d runs, so none of them counts. If you did not edit it, the command itself writes "
+            "it: %s, then `.sci/sci check`." % (", ".join(again[:3]), max(runs[p] for p in again), fix))
 
 
 def cmd_check(args):
@@ -5824,8 +5931,10 @@ def cmd_check(args):
         ok = bool(r is not None and r.ok) and p_ok is not False and not viol and not edited and not broke
         if viol and r is not None and r.ok:
             lines.append("CHECK COUNTS AS FAIL: the tests pass, but protected/locked tests were changed (see GUARD).")
+        if not args.cmd:
+            note_rewrote(t, edited)
         if edited:
-            lines.append(edited_text("THE CHECK", edited))
+            lines.append(edited_text("THE CHECK", edited, None if args.cmd else t))
         elif args.cmd and args.cmd.strip() != t["verify"].strip():
             # Another command answers a question; it is not the task's check: no strike, no restore point, and its
             # PASS neither clears STOP nor stands for the task's.
@@ -6317,9 +6426,11 @@ def cmd_verify(args):
                 st["last_build_tree"], st["last_build_cmd"] = cur_tree, build
         if not edited:
             lines += save_steps(st, t, results)
+        if t:
+            note_rewrote(t, edited)
         if edited:
             ok = False
-            lines.append(edited_text("VERIFY", edited))
+            lines.append(edited_text("VERIFY", edited, t))
         if t and spec_hash(t) != spec0:
             ok = False
             lines.append("%s's verify command changed while verify ran. Run `.sci/sci verify` again." % tid)
@@ -6454,18 +6565,24 @@ def cmd_done(args):
         added_list = [norm_rel(repo.root, a) for a in args.add or []]
         # Untracked files to commit: new ones, and ones that existed before but are in the task's scope.
         new_untracked = [p for s, p in changes if s != "D" and p not in tracked and (
-            (s == "A" and p not in pre_untracked) or match_any(p, t["scope"]) or p in added_list)]
+            (s == "A" and p not in pre_untracked and (is_test(p, cfg) or not LEFTOVER_RE.search(p)))
+            or match_any(p, t["scope"]) or p in added_list)]
         junk = [p for p in new_untracked if not (match_any(p, t["scope"]) or is_test(p, cfg) or p in added_list
                                                  or COMPANION_RE.search(p))]
         if junk:
             refuse("Untracked files created during %s are not in its scope: %s" % (t["id"], ", ".join(junk[:10])),
-                   "Delete them, move scratch work into .sci/scratch/, or include them: .sci/sci done -m \"...\" --add <file>")
+                   "Needed? `.sci/sci task scope %s`, then `.sci/sci done`. Not needed? Delete them; scratch work belongs in "
+                   ".sci/scratch/." % paths_arg(junk))
         added = set(p for s, p in changes if s == "A")
         outside = [p for p in out_of_scope(store, t, [p for _, p in changes]) if p not in added_list
                    and (p in added or not is_doc(p, cfg))]
         if outside and not args.allow_outside:
-            refuse("Changes outside %s's scope: %s" % (t["id"], ", ".join(outside[:10])),
-                   "Revert them (`.sci/sci restore --paths <file>`), or justify: .sci/sci done -m \"...\" --allow-outside \"<why>\"")
+            wrote = len(check_wrote(t, outside)) == len(outside)
+            refuse("Changes outside %s's scope: %s%s" % (t["id"], ", ".join(outside[:10]),
+                                                         ", changed while a check ran." if wrote else ""),
+                   WROTE_FIX % {"f": paths_arg(outside)} + " Then `.sci/sci done`." if wrote else
+                   "Your mistake? `.sci/sci restore --paths %s`, then `.sci/sci done`. Needed, or not your edit? `.sci/sci done "
+                   "-m \"...\" --allow-outside \"<why>\"` commits them too, and the human reads why." % paths_arg(outside))
         notes = []
         if doc_only:
             notes.append("Only documentation, comments or layout changed since verify (%s); the verification "
@@ -6715,10 +6832,23 @@ def cmd_restore(args):
             changes = [(s_, p) for s_, p in tree_changes(repo, target, cur_tree, other and [":(literal)" + p for p in other])
                        if p not in locks]
         if paths is None and not args.all:  # edits outside the task can be the human's, made while the agent worked
-            foreign = out_of_scope(store, t, [p for _, p in changes])
+            foreign = not_of_task(store, t, [p for _, p in changes])
             changes = [(s_, p) for s_, p in changes if p not in foreign]
-        if not changes and not lock_fix and not region_fix:
-            print("Nothing to restore: files already match the %s state%s." % (to, " for those paths" if paths else ""))
+        far, since = [], []
+        if other and to == "green":
+            since = [(s_, p) for s_, p in tree_changes(repo, t["start_tree"], cur_tree, [":(literal)" + p for p in other])
+                     if p not in locks]
+        if since and not args.to:
+            # A file outside the scope, named on purpose: the last PASS may already hold the edit, so back to the start.
+            out_there = not_of_task(store, t, sorted(set(p for _, p in changes + since)))
+            far = [(s_, p) for s_, p in since if p in out_there]
+            changes = [(s_, p) for s_, p in changes if p not in out_there]
+        where = "the last PASS" if to == "green" else "the start"
+        if not changes and not far and not lock_fix and not region_fix:
+            print("Nothing to restore: files already match %s of %s%s." % (where, t["id"], " for those paths" if paths else ""))
+            if since:
+                print("To undo all that %s changed in them: .sci/sci restore --to start --paths %s"
+                      % (t["id"], paths_arg([p for _, p in since])))
             if foreign:
                 print("Changed outside this task's scope, and left alone: %s. Undo them too: .sci/sci restore --all"
                       % ", ".join(foreign[:8]))
@@ -6734,20 +6864,8 @@ def cmd_restore(args):
         t["attempts"] = int(t.get("attempts") or 0) + 1
         n = t["attempts"]
         set_ref(repo, "%s/attempt-%d" % (t["id"], n), cur_tree, "sci %s attempt %d" % (t["id"], n))
-        patch = save_attempt_patch(repo, t, target, cur_tree, "attempt%d" % n)
-        restore = [p for s_, p in changes if s_ != "A"]
-        delete = [p for s_, p in changes if s_ == "A"]
-        for chunk in chunked(restore, 150):
-            git(repo.root, ["--literal-pathspecs", "restore", "--source=%s" % target, "--worktree", "--"] + chunk)
-        for p in delete:
-            fp = repo.root / p
-            with contextlib.suppress(OSError):
-                fp.unlink()
-            d = fp.parent
-            while d != repo.root and d.is_dir() and not any(d.iterdir()):
-                with contextlib.suppress(OSError):
-                    d.rmdir()
-                d = d.parent
+        for tree, part in ((target, changes), (t.get("start_tree"), far)):
+            write_files(repo, tree, [p for s_, p in part if s_ != "A"], [p for s_, p in part if s_ == "A"])
         for p, new in sorted(region_fix.items()):
             with open(str(repo.root / p), "w", encoding="utf-8", newline="") as f:
                 f.write(new)
@@ -6761,18 +6879,21 @@ def cmd_restore(args):
                 unrecoverable.append(p)
         st["violations"] = []
         t["verified_tree"] = None
+        after = snapshot(repo, cfg)[0]
+        patch = save_attempt_patch(repo, t, after, cur_tree, "attempt%d" % n)  # just what was undone, so it applies again
         if t.get("last_check"):
             # Restoring is not a fix attempt: the check that confirms the restored files compares with them.
-            t["last_check"]["tree"] = snapshot(repo, cfg)[0]
+            t["last_check"]["tree"] = after
         fresh = to == "start" and not paths and (t.get("strikes") or t.get("stop"))
         if fresh:  # back to the start: a new approach, so strikes count from zero (stop_cycles stays)
             t.update({"strikes": 0, "stop": None, "resets": int(t.get("resets") or 0) + 1})
         store.log("RESTORE", task=t["id"], msg=to, files=len(changes), locked=lock_fix, attempt=n)
         store.save()
-    if changes:
-        names = restore + ["%s (removed)" % p for p in delete]
-        print("Restored %d file(s) to the %s state of %s: %s" % (
-            len(changes), to, t["id"], ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")))
+    for part, text in ((changes, where + " of"), (far, "how they were before")):
+        names = [p for s_, p in part if s_ != "A"] + ["%s (removed)" % p for s_, p in part if s_ == "A"]
+        if names:
+            print("Restored %d file(s) to %s %s: %s" % (
+                len(names), text, t["id"], ", ".join(names[:12]) + (" ..." if len(names) > 12 else "")))
     if foreign:
         print("Left alone, because %s outside this task's scope: %s. Yours too? .sci/sci restore --all"
               % ("they are" if len(foreign) > 1 else "it is", ", ".join(foreign[:8]) + (", ..." if len(foreign) > 8 else "")))
@@ -6789,6 +6910,8 @@ def cmd_restore(args):
               "and leave the tests as they are now." % (", ".join(whole), repo.rel(patch) if patch else "the patch"))
     if patch:
         print("Your previous version is saved: %s (re-apply: git apply %s)" % (repo.rel(patch), repo.rel(patch)))
+    else:
+        print("Your previous version is saved in git: refs/sci/%s/attempt-%d" % (t["id"], n))
     if to == "start" and not paths:
         out(tried_lines(st, t))
     if fresh:
@@ -7068,8 +7191,9 @@ def cmd_golden(args):
             refuse("Re-recording a golden needs --reason (shown to the human).")
         old = {}
         if a == "update":
-            with contextlib.suppress(OSError, ValueError):
-                old = json.loads(read_text(golden_path(repo, name)) or "{}")
+            old = store.st["goldens"].get(name) or {}  # its command and tolerances, if the file is lost
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                old = json.loads(read_text(golden_path(repo, name)))
         cmd = args.cmd or old.get("cmd")
         if not cmd:
             refuse("Missing --cmd.", ".sci/sci golden add %s --cmd \"python examples/run.py --steps 50\"" % name)
