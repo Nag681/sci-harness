@@ -53,8 +53,8 @@ were reproduced on 3.4.2 first, and each has a test.
   that the runner gave up and runs every test, also with a baseline that an older version recorded.
 - The failing tests of mocha are read by name. Before, one known failure kept every task from passing.
 - Rust: tests in a new file that no `mod` line declares never run, and nothing said so.
-- After `task block`, the half-written test failed the suite of every other task. When the task went on, its lock was
-  gone, and its commit held only what had changed since.
+- After `task block`, the half-written test failed the suite of every other task, also when the agent had committed it by
+  hand. When the task went on, its lock was gone, and its commit held only what had changed since.
 - `restore` also put back files outside the task, which can be the human's, and deleted their notes. The patch it saved
   did not always apply, and lost bytes of files that are not UTF-8.
 - A check that rewrites a tracked file was to be run again, forever. The second time in a row, sci now says how to end

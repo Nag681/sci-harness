@@ -3537,10 +3537,6 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             return "Run `.sci/sci check`: it also reruns what failed (%s)." % p["label"]
         return finish_text(t)
     nxt = next_eligible(st)
-    early = st.get("rebaseline")
-    if nxt and early and nxt["id"] != early["task"]:
-        return ("%s is not finished, but its test is in the commits already (%s), so the suite would fail on it in every other "
-                "task. Record that: `.sci/sci baseline`. Then `.sci/sci task start`." % (early["task"], few(early["files"], 3)))
     if nxt:
         return "Start the next task: `.sci/sci task start` (%s: %s)." % (nxt["id"], trunc(nxt["title"], 70))
     if all(x["status"] == "done" for x in tasks):
@@ -5042,36 +5038,121 @@ def unfinished(store, t, now_tree):
             for _, p in tree_changes(repo, t["start_tree"], now_tree) if now.get(p) != top.get(p)}
 
 
-def committed_tests(store, t, now_tree):
-    """The tests of unfinished task `t` that are in the history already: committed by hand, not by `done`."""
-    repo, head = store.repo, head_sha(store.repo)
+def committed_since(store, t):
+    """The files of the commits made by hand since task `t` began: those that no remote has, for a pull brings the work of
+    others."""
+    if not head_sha(store.repo) or head_sha(store.repo) == t.get("start_head"):
+        return set()
+    return set(p.strip("\n") for p in git(store.repo.root, ["log", "-z", "--format=", "--name-only", "HEAD", "--not", "--remotes"] + (
+        [t["start_head"]] if t.get("start_head") else [])).stdout.split("\0") if p.strip("\n"))
+
+
+def committed_early(store, t, now_tree):
+    """What somebody committed by hand of the unfinished task `t` and the suite of every other task could fail on: (files
+    to put aside, source files that stay although they hold such tests). Its own test files go: those that it locked, that
+    its check names or that no remote has (a pull brings the tests of others). Tests inside a source file (Rust) stay
+    with the code. But when its state does not even compile, no other task could work with it, so all its files go."""
+    repo, head, lc = store.repo, head_sha(store.repo), t.get("last_check") or {}
     if not head or head == t.get("start_head"):
-        return []
+        return [], []
     top, was = tree_entries(repo, head), tree_entries(repo, t["start_head"]) if t.get("start_head") else {}
-    return [p for _, p in tree_changes(repo, t["start_tree"], now_tree) if top.get(p) and top.get(p) != was.get(p)
-            and (is_test(p, store.cfg) or p in (t.get("locked_regions") or {}))]
+    unbuilt, cfg = lc.get("unbuilt"), store.cfg
+    found = [p for _, p in tree_changes(repo, t["start_tree"], now_tree) if top.get(p) and top.get(p) != was.get(p)]
+    inline = set(p for p in found if p in (t.get("locked_regions") or {}) or region_lockable(repo, cfg, p))
+    found = [p for p in found if is_test(p, cfg) or p in inline or unbuilt and p not in not_of_task(store, t, [p])]
+    if not found:
+        return [], []
+    own = set(t.get("locked") or {}) | named_by_check(store, t, now_tree) | committed_since(store, t)
+    return [p for p in found if p in own and (unbuilt or p not in inline)], [] if unbuilt else [p for p in inline if p in own]
+
+
+def first_versions(store, t, now_tree):
+    """{path: its entry when task `t` began} for its files that were committed by hand: they are still its work."""
+    old, done = tree_entries(store.repo, t["start_tree"]), committed_since(store, t)
+    changed = [p for _, p in tree_changes(store.repo, t["start_tree"], now_tree) if p in done] if done else []
+    return {p: old.get(p) for p in set(changed) - set(not_of_task(store, t, changed))}
 
 
 def put_aside(store, t):
     """Take the unfinished files of parked task `t` out of the working tree. What can be the human's stays: files outside
     its scope and, unless its scope names them, documents, notes, logs and untracked files from before the task. Returns
     lines to print."""
-    repo, cfg = store.repo, store.cfg
+    repo, cfg, lc = store.repo, store.cfg, t.get("last_check") or {}
     tree = snapshot(repo, cfg)[0]
-    base = unfinished(store, t, tree)
+    base, old = unfinished(store, t, tree), tree_entries(repo, t["start_tree"])
     tracked, before = tracked_set(repo), set(t.get("preexisting_untracked") or [])
     theirs = set(not_of_task(store, t, sorted(base))) | set(
         p for p in base if not match_any(p, t["scope"]) and not is_test(p, cfg) and (is_doc(p, cfg) or (
             p not in tracked and (p in before or LOOSE_TEXT_RE.match(p) or LEFTOVER_RE.search(p)))))
-    mine = sorted(set(base) - theirs)
-    t["parked"] = {"tree": tree, "base": base, "aside": mine}
+    early, stay = committed_early(store, t, tree)
+    if not set(base) - theirs and lc.get("ok") and lc.get("tree") == tree:
+        early = []  # all of it is in the commits, and passes
+    base.update((p, old.get(p)) for p in early)
+    mine = sorted(set(base) - theirs | set(early))
+    t["parked"] = {"tree": tree, "base": base, "aside": mine, "first": first_versions(store, t, tree), "early": early,
+                   "stay": stay}
     if not mine:
         return []
     set_ref(repo, t["id"] + "/parked", tree, "sci %s parked" % t["id"])
     store.save()  # first the record, then the files
     write_files(repo, tree_with(repo, tree, {p: base[p] for p in mine}), [p for p in mine if base[p]],
                 [p for p in mine if not base[p]])
-    return ["  Put aside until %s starts again (its unfinished files): %s" % (t["id"], few(mine))]
+    return ["  Put aside until %s starts again (its unfinished files): %s%s" % (t["id"], few(mine), (
+        ". %s in the commits already, so git shows a change there: leave it." % (few(early) + (" is" if len(early) == 1 else " are"))
+        if early else ""))]
+
+
+def keep_aside(store, t, tree):
+    """Git shows a test that put_aside took out as deleted when a commit holds it, so somebody may bring it back (`git
+    checkout .`), and the suite would fail on it: put it aside again, unless task `t` works on it (its scope, its check or
+    its locks name it) or a finished task needs it like this. Returns (tree, lines)."""
+    repo, st, lines = store.repo, store.st, []
+    waiting = [o for o in st["tasks"] if (o.get("parked") or {}).get("early")]
+    if not waiting:
+        return tree, lines
+    now, used = tree_entries(repo, tree), set()
+    if t:
+        used = set(t.get("locked") or {}) | named_by_check(store, t, tree)
+    for o in waiting:
+        base, kept = o["parked"]["base"], tree_entries(repo, o["parked"]["tree"])
+        back = [p for p in o["parked"]["early"] if p in now and now[p] == kept.get(p) and p not in used
+                and not (t and match_any(p, t["scope"]))
+                and (st.get("protected") or {}).get(p, {}).get("sha") != file_sha(repo.root / p)]
+        if back:
+            write_files(repo, tree_with(repo, tree, {p: base[p] for p in back if base[p]}), [p for p in back if base[p]],
+                        [p for p in back if not base[p]])
+            lines.append("note: %s belongs to %s, which waits for an answer, and was back in the folder. sci put it aside "
+                         "again: it returns when %s goes on." % (few(back), o["id"], o["id"]))
+    return snapshot(repo, store.cfg)[0] if lines else tree, lines
+
+
+def tests_that_wait(store, failing):
+    """{failing test: its task} for those of `failing` that a parked task wrote inside a source file which somebody
+    committed by hand. They cannot be put aside without the code, and no other task has to make them pass."""
+    res = {}
+    for o in store.st["tasks"] if failing else []:
+        for p in (o.get("parked") or {}).get("stay") or []:
+            module = re.sub(r"^(?:.*/)?src/|(?:^|/)(?:mod|lib|main)\.rs$|\.rs$", "", p).replace("/", "::")
+            now, old = (test_region_text(p, x) for x in (read_text(store.repo.root / p), blob_text(store.repo, o["start_tree"], p)))
+            for f in failing:
+                fn = re.compile(r"\bfn\s+%s\b" % re.escape(f.rsplit("::", 1)[-1]))
+                if (not module or f.startswith(module + "::")) and fn.search(now) and not fn.search(old):
+                    res[f] = o["id"]
+    return res
+
+
+def split_failures(store, failing):
+    """(known failures of the baseline, {unfinished tests of parked tasks: task}, the new ones among `failing`)."""
+    known = set((store.st.get("baseline") or {}).get("failures") or [])
+    wait = tests_that_wait(store, [f for f in failing if f not in known])
+    return known, wait, [f for f in failing if f not in known and f not in wait]
+
+
+def still_aside(st, now):
+    """The files of parked tasks that are in the working tree as put_aside left them. Git shows a change where somebody had
+    committed them by hand."""
+    return [p for o in st["tasks"] if o.get("parked") for p in o["parked"]["aside"]
+            if tuple((now.get(p) or ())[:2]) == tuple((o["parked"]["base"].get(p) or ())[:2])]
 
 
 def bring_back(store, t, now_tree):
@@ -5139,28 +5220,33 @@ def begin_task(store, t):
     resumed = t.get("start_tree") and (t.get("parked") is not None or t["status"] == "blocked")
     tree, _ = snapshot(repo, cfg)
     untracked, dirty, base = untracked_list(repo, cfg), dirty_tracked(repo, cfg) if head_sha(repo) else [], {}
+    dirty = sorted(set(dirty) - set(still_aside(st, tree_entries(repo, tree))))
     if resumed:
-        parked = t.get("parked") or {"tree": tree, "base": unfinished(store, t, tree), "aside": []}
+        parked = t.get("parked") or {"tree": tree, "base": unfinished(store, t, tree), "aside": [],
+                                     "first": first_versions(store, t, tree)}
         now, kept = tree_entries(repo, tree), tree_entries(repo, parked["tree"])
         # Changes that stayed in the working tree and are still there count from before the task.
         base = {p: e for p, e in parked["base"].items() if p not in parked["aside"] and now.get(p) == kept.get(p)}
+        same = set(still_aside({"tasks": [t]}, now)) | set(p for p in kept if p not in parked["aside"] and now.get(p) == kept[p])
+        first = {p: e for p, e in (parked.get("first") or {}).items() if p in same}
         if parked["aside"]:
             aside += bring_back(store, t, tree)
         elif base:
             aside.append("  Goes on with its changes from before the break: " + few(sorted(base)))
         untracked = sorted(set(untracked) - (set(base) - set(t.get("preexisting_untracked") or [])))
         dirty = sorted(set(dirty) - (set(base) - set(t.get("preexisting_dirty") or [])))
-        tree = tree_with(repo, tree, base)
+        tree = tree_with(repo, tree, dict(base, **first))
     if t["status"] == "blocked":
         store.log("TASK_UNBLOCK", task=t["id"], msg="started")
     if not resumed:
         t.update({"was_locked": [], "locked": {}, "lock_none": None, "unlocked": [], "locked_regions": {}, "red": False,
                   "ran": {}, "large_said": 0})
-    t.update({"status": "active", "started": now_iso(), "start_tree": tree, "start_head": head_sha(repo),
+    t.update({"status": "active", "started": now_iso(), "start_tree": tree,
+              "start_head": t.get("start_head") if resumed else head_sha(repo),
               "preexisting_untracked": untracked, "strikes": 0, "stop": None, "stop_cycles": 0, "resets": 0,
               "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
               "pending": None, "uncompiled": [], "left_out": [], "parked": None, "rewrote": {}})
-    st["active"], st["rebaseline"] = t["id"], None
+    st["active"] = t["id"]
     st["violations"] = []
     notes = unignore_scoped(store, t)
     if not resumed and notes and any("no longer ignores" in n for n in notes):
@@ -5248,8 +5334,6 @@ def cmd_task_block(args):
                 print("Its changes stay in the working tree until another task starts. Then sci puts them aside, and brings "
                       "them back when %s starts again. A copy: %s" % (t["id"], repo.rel(p)))
             st["active"], t["parked"] = None, {}
-            early = committed_tests(store, t, tree) if cfg.get("regress_cmd") or cfg.get("test_cmd") else []
-            st["rebaseline"] = {"task": t["id"], "files": early} if early else None
         t["status"] = "blocked"
         t["block_reason"] = args.reason
         store.log("TASK_BLOCK", task=t["id"], msg=args.reason)
@@ -5397,7 +5481,12 @@ def verify_tokens(cmd):
     return res
 
 
-def lock_candidates(repo, cfg, t, cur_tree):
+def named_by_check(store, t, tree):
+    """The test files that the verify command of task `t` names one by one, not those of a folder it names."""
+    return set(lock_candidates(store.repo, store.cfg, dict(t, start_tree=None), tree, folders=False)[0])
+
+
+def lock_candidates(repo, cfg, t, cur_tree, folders=True):
     """Files that define the task's acceptance. Returns (files, missing).
     files: test files named in the verify command or inside directories it names, tests changed in this task,
     and non-test scripts it names that lie outside a non-empty task scope. Files the task is meant to change
@@ -5435,6 +5524,8 @@ def lock_candidates(repo, cfg, t, cur_tree):
             if is_test(rel, cfg) or (t["scope"] and not match_any(rel, t["scope"])):
                 cands.append(rel)
         elif p.is_dir():
+            if not folders:
+                continue
             inside = [c for c in changed if c.startswith(rel.rstrip("/") + "/") and is_test(c, cfg)]
             if not inside:
                 inside = [x for x in git(repo.root, ["ls-files", "-z", "--", rel]).stdout.split("\0")
@@ -5540,9 +5631,10 @@ def rust_lock_candidates(repo, cfg, t, changed):
 def lock_tests(store, t, paths=None, none_reason=None):
     """Freeze the task's acceptance tests: `paths`, or what its verify command and its changes name. Refuses when it
     cannot tell, and for a guarded test that changed. Returns the lines to print."""
-    repo, st, cfg = store.repo, store.st, store.cfg
+    repo, st, cfg, lines = store.repo, store.st, store.cfg, []
     if paths is None and not none_reason:
-        paths, missing = lock_candidates(repo, cfg, t, snapshot(repo, cfg)[0])
+        tree, lines = keep_aside(store, t, snapshot(repo, cfg)[0])
+        paths, missing = lock_candidates(repo, cfg, t, tree)
         if not paths and missing:
             refuse("The verify command names files that do not exist yet: %s" % ", ".join(missing[:5]),
                    "Write the acceptance test first and `.sci/sci check` it (FAIL expected), then `.sci/sci lock`. "
@@ -5593,8 +5685,8 @@ def lock_tests(store, t, paths=None, none_reason=None):
         if t["scope"]:
             L.append("Files in the task scope (%s) are what the task changes, so they are never locked."
                      % trunc(", ".join(t["scope"]), 80))
-        return L
-    return ["Locked for %s: %s" % (t["id"], lock_desc(t))]
+        return lines + L
+    return lines + ["Locked for %s: %s" % (t["id"], lock_desc(t))]
 
 
 def cmd_lock(args):
@@ -5712,6 +5804,9 @@ def run_build(store, cmd):
     return r, report_run(store.repo, store.cfg, r, "build", quiet_pass=True)
 
 
+UNBUILT_RE = re.compile(r"^error: could not compile |\[build failed\]$")  # cargo, go
+
+
 def how_it_failed(run):
     """One line about a failed run: the first failing test and the first error in the output."""
     err = next((re.sub(r"^E\s+", "", ln.strip()) for ln in run.lines[1:]
@@ -5758,7 +5853,8 @@ def record_attempt(store, t, ok, tree, run, guard_only=False, broke=""):
         if why and is_locked(t) and changed and why not in (t.get("failed_with") or []):
             t["failed_with"] = ((t.get("failed_with") or []) + [why])[-6:]
     t["last_check"] = {"ok": ok, "tree": tree, "t": now_iso(), "run": run.n if run else None, "broke": broke,
-                       "failing": (run.failing[:20] if run else []), "empty": bool(run and run.empty)}
+                       "failing": (run.failing[:20] if run else []), "empty": bool(run and run.empty),
+                       "unbuilt": bool(run and not run.ok and any(UNBUILT_RE.search(ln) for ln in run.lines))}
     return msgs
 
 
@@ -6013,6 +6109,7 @@ def cmd_check(args):
         t = require_active(st)
         tid, cmd = t["id"], args.cmd or t["verify"]
         cur_tree, big = snapshot(repo, cfg)
+        cur_tree, lines = keep_aside(store, t, cur_tree)
         cmd_fp = step_fp(store, cur_tree, cmd)
         env = env_stamp(repo.root, cmd)
         viol = run_guard(repo, st, cfg, t, cur_tree)
@@ -6023,7 +6120,7 @@ def cmd_check(args):
         if pend:
             pfp, penv = step_fp(store, cur_tree, pend["full"]), env_stamp(repo.root, pend["full"])
     # The command runs without the state lock, so note/hyp/now keep working meanwhile.
-    lines, r, built, ok_b, ref, p_ok, ran = [], None, None, True, cur_tree, None, []
+    r, built, ok_b, ref, p_ok, ran = None, None, True, cur_tree, None, []
     if build:
         built, blines = run_build(store, build)
         ok_b = built.ok
@@ -6398,15 +6495,17 @@ def no_stop_variant(cmd, said=""):
     return res if res != " ".join(shlex.quote(w) for w in words) and not stops_early(res) else None
 
 
-def suite_doubts(st, r):
-    """Why a failing suite run whose named failures are all known baseline failures still does not pass."""
-    b = st.get("baseline") or {}
+def suite_doubts(st, r, wait=0):
+    """Why a failing suite run whose named failures are all known still does not pass. `wait`: how many of them are
+    unfinished tests of parked tasks."""
+    b = st.get("baseline") or {"failed_n": 0}
     why = []
     if crashed(r.rc):
         why.append("the suite was killed (exit %d), so the tests after that point never ran" % r.rc)
     if left_out_tests(r):
         why.append(left_out_tests(r))
     n0, n = b.get("failed_n"), failure_count(r.lines)
+    n = n - wait if n is not None else None
     if b.get("summary") and not r.summary:
         why.append("the suite ended without its summary line (it aborted or crashed)")
     elif n0 is not None and n is not None and n > n0:
@@ -6426,8 +6525,7 @@ def run_suite(store, cmd, kind, tid, timeout):
     """Run the regression suite. When it stops early and names only known failures, the tests after them never ran, so it
     runs once more in the variant that runs them all."""
     r = run_cmd(store, cmd, kind, tid, timeout)
-    known = set((store.st.get("baseline") or {}).get("failures") or [])
-    why = left_out_tests(r) if not r.ok and not r.timed_out and r.failing and known.issuperset(r.failing) else None
+    why = left_out_tests(r) if not r.ok and not r.timed_out and r.failing and not split_failures(store, r.failing)[2] else None
     variant = no_stop_variant(cmd, gave_up(r)) if why else None
     if variant:
         full = run_cmd(store, variant, kind, tid, timeout)
@@ -6445,12 +6543,15 @@ def judge_suite(store, r, covered):
     said = [r.note] if r.note else []
     if r.ok:
         return True, said + report_run(repo, cfg, r, "regression suite", quiet_pass=True)[:1]
-    known = set((st.get("baseline") or {}).get("failures") or [])
-    new = [f for f in r.failing if f not in known]
-    doubts = suite_doubts(st, r) if r.failing and not new and st.get("baseline") and not r.timed_out else []
-    if r.failing and not new and st.get("baseline") and not r.timed_out and not doubts:
-        return True, said + ["PASS regression suite: only the %d known pre-existing failures (baseline) | log %s"
-                             % (len(r.failing), repo.rel(r.log))]
+    _, wait, new = split_failures(store, r.failing)
+    excused = r.failing and not new and (st.get("baseline") or len(wait) == len(r.failing)) and not r.timed_out
+    doubts = suite_doubts(st, r, len(wait)) if excused else []
+    if excused and not doubts:
+        old = len(r.failing) - len(wait)
+        return True, said + ["PASS regression suite: only %s | log %s" % (" and ".join(x for x in (
+            "the %d known pre-existing failures (baseline)" % old if old else "",
+            "the unfinished tests of %s, which waits for an answer (%s)" % (", ".join(sorted(set(wait.values()))), few(sorted(wait)))
+            if wait else "") if x), repo.rel(r.log))]
     lines = said + report_run(repo, cfg, r, "regression suite")
     if doubts:
         lines.append("NOT ONLY KNOWN FAILURES: the failing tests it names are all in the baseline, but %s."
@@ -6548,10 +6649,10 @@ def run_step(store, s, tid, timeout):
     ok = r.ok
     if s["kind"] == "suite":
         ok, lines = judge_suite(store, r, s["covers"])
-        known = set((st.get("baseline") or {}).get("failures") or [])
-        s["new"] = [f for f in r.failing if f not in known]
+        known, wait, s["new"] = split_failures(store, r.failing)
         if ok and known:
-            s["known_left"] = [sorted(known & set(r.failing)), 0 if r.ok else failure_count(r.lines)]
+            n = failure_count(r.lines)
+            s["known_left"] = [sorted(known & set(r.failing)), 0 if r.ok else n - len(wait) if n is not None else None]
     elif ok:
         lines = report_run(repo, cfg, r, s["label"], quiet_pass=True)[:1]
         blocker = reuse_blocker(s["cmd"]) if r.secs >= 10 else None
@@ -6618,6 +6719,7 @@ def cmd_verify(args):
         tid = t["id"] if t else None
         spec0 = spec_hash(t) if t else None
         cur_tree, big = snapshot(repo, cfg)
+        cur_tree, noted = keep_aside(store, t, cur_tree)
         fp = code_fp(store, cur_tree)
         viol = run_guard(repo, st, cfg, t, cur_tree)
         build = build_needed(store, cur_tree)
@@ -6631,6 +6733,7 @@ def cmd_verify(args):
         for ln in ls:
             print(ln, flush=True)
 
+    say(noted)
     ok, results, built, ref = not viol, [], None, cur_tree
     edited, outs, rewrote = [], [], []
     if viol:
@@ -6883,7 +6986,8 @@ def cmd_done(args):
         if args.no_lock and not is_locked(t):
             add_review(st, t["id"], "no-lock", args.no_lock)
         commit, left = None, []
-        paths = sorted(set(p for _, p in changes))
+        # A file that is gone from the snapshot but still there was only ignored during the task.
+        paths = sorted(set(p for s, p in changes if s != "D" or not os.path.lexists(str(repo.root / p))))
         if paths and cfg.get("commit", True) and not args.no_commit:
             for chunk in chunked(new_untracked, 200):
                 git(repo.root, ["--literal-pathspecs", "add", "--"] + chunk)
@@ -7724,7 +7828,6 @@ def cmd_baseline(args):
         if excused:
             add_review(st, st.get("active"), "baseline", "recorded again after work had begun, with %d more known failure(s): "
                        "%s" % (len(excused), ", ".join(excused[:8])))
-        st["rebaseline"] = None
         st["baseline"] = {"t": now_iso(), "cmd": cmd, "rc": r.rc, "failures": r.failing, "head": head_sha(repo),
                           "failed_n": failure_count(r.lines), "summary": bool(r.summary)}
         enrolled = args.cmd or not cfg.get("regress_cmd") or switched
