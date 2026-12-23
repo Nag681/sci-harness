@@ -85,6 +85,7 @@ DEFAULT_CONFIG = {
     "tail_lines": 25,
     "max_diff_lines": 400,
     "snapshot_max_kb": 512,
+    "scratch_warn_mb": 5000,
     "keep_runs": 80,
     "commit": True,
     "autopilot": False,
@@ -185,6 +186,10 @@ def fmt_secs(s):
     if s < 3600:
         return "%dm%02ds" % (s // 60, s % 60)
     return "%dh%02dm" % (s // 3600, (s % 3600) // 60)
+
+
+def fmt_size(n):
+    return "%.0f GB" % (n / 1e9) if n >= 9.95e9 else "%.1f GB" % (n / 1e9) if n >= 9.5e7 else "%.0f MB" % (n / 1e6)
 
 
 _GLOB_CACHE = {}
@@ -4566,6 +4571,7 @@ def out(lines):
 
 def footer(store):
     st = store.st
+    out(low_disk(store))
     print(anchor_line(st))
 
 
@@ -4847,6 +4853,92 @@ def remove_leftovers(repo):
                 p.unlink()
 
 
+def entry_sizes(folder, secs=2.0):
+    """([(bytes, name, last change)] of what lies in `folder`, the largest first, whether `secs` were enough to count it
+    all). Folders take turns, so one with a million small files hides no large one. A file with two names counts once."""
+    size, last, seen = {}, {}, set()
+    todo, end = collections.deque([("", str(folder))]), time.time() + secs
+    while todo and time.time() < end:
+        name, path = todo.popleft()
+        with contextlib.suppress(OSError), os.scandir(path) as it:
+            for e in it:
+                top = name or e.name
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append((top, e.path))
+                        continue
+                    s = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if s.st_nlink > 1:
+                    if (s.st_dev, s.st_ino) in seen:
+                        continue
+                    seen.add((s.st_dev, s.st_ino))
+                size[top] = size.get(top, 0) + (s.st_blocks * 512 if hasattr(s, "st_blocks") else s.st_size)
+                last[top] = max(last.get(top, 0), s.st_mtime)
+    return sorted(((n, name, last[name]) for name, n in size.items()), reverse=True), not todo
+
+
+def scratch_use(store, least):
+    """(bytes in .sci/scratch, from `least` bytes on also what takes them and what could go). Builds, downloads and old runs
+    pile up there, and git ignores the folder, so nobody sees it grow until the disk is full."""
+    repo, st, cfg = store.repo, store.st, store.cfg
+    rows, whole = entry_sizes(repo.dir / "scratch")
+    total = sum(r[0] for r in rows)
+    if total < max(least, 1):
+        return total, ""
+    cmds = " ".join([t.get("verify") or "" for t in st["tasks"]] + [g.get("cmd") or "" for g in st["goldens"].values()]
+                    + [cfg.get(k) or "" for k in ("test_cmd", "regress_cmd", "build_cmd")])
+    said, unused = [], None
+    for n, name, last in [r for r in rows[:5] if r[0] * 50 >= total]:
+        key, days = "scratch/" + name, int((time.time() - last) / 86400)
+        by = "a check uses it" if re.search(re.escape(key) + r"(?![\w.-])", cmds) else ""
+        if not by:
+            hit = git(repo.root, ["grep", "-lFw", "-e", key], check=False).stdout.splitlines()
+            by = "named in " + hit[0] if hit else ""
+        if not by and days and unused is None:
+            unused = name
+        by = ", ".join(x for x in (by, "unchanged for %d day%s" % (days, "s" * (days > 1)) if days else "") if x)
+        said.append("%s %s%s" % (name, fmt_size(n), " (%s)" % by if by else ""))
+    return total, "%s/scratch takes %s%s: %s. sci deletes nothing there. Delete what you do not need any more%s" % (
+        SD, "" if whole else "more than ", fmt_size(total), ", ".join(said),
+        ", for example: rm -r " + shlex.quote("%s/scratch/%s" % (SD, unused)) if unused else ".")
+
+
+def scratch_hint(store):
+    """Said at `done` when the folder got large, and again each time it has grown by half."""
+    least, st = int(store.cfg.get("scratch_warn_mb") or 0) * 10 ** 6, store.st
+    total, line = scratch_use(store, least) if least else (0, "")
+    said = st.get("scratch_said") or 0
+    if not line:
+        st.pop("scratch_said", None)
+    elif total < 1.5 * said:
+        st["scratch_said"] = min(said, total)
+    else:
+        st["scratch_said"] = total
+        return [line]
+    return []
+
+
+DISK_LOW = 10 ** 9
+
+
+def low_disk(store):
+    """Lines to print when a disk that the work needs is almost full. WSL keeps Linux's disk and its swap as files on a
+    Windows drive, by default C:. When that one is full, Linux still reports free space, and programs get killed."""
+    places = [(str(store.repo.root), "this disk")]
+    if hasattr(os, "uname") and "microsoft" in os.uname().release.lower() and os.path.ismount("/mnt/c"):
+        places.append(("/mnt/c", "the Windows drive C:, where WSL keeps Linux's disk and swap,"))
+    for d, name in places:
+        with contextlib.suppress(OSError):
+            free = shutil.disk_usage(d).free
+            if free < DISK_LOW:
+                return ["DISK ALMOST FULL: %s has %s left. Builds, tests and saved files then fail in ways that look like "
+                        "bugs. Free some space before you go on, or ask the human what can go." % (name, fmt_size(free))
+                        ] + [x for x in [scratch_use(store, 10 ** 8)[1]] if x]
+    return []
+
+
 def cmd_resume(args):
     store = load_store()
     repo = store.repo
@@ -4880,6 +4972,7 @@ def cmd_resume(args):
     c = task_counts(st)
     L = ["=== .sci/sci resume | session %d | %s @ %s | %d changed/untracked files | sci %s ===" % (
         st["session"], br, h[:8] if h else "(no commits)", ndirty, VERSION)]
+    L += low_disk(store)
     newer = installed_newer()
     if newer:
         L.append("note: sci %s is installed; this project still runs %s. Update its copy (the state is kept): "
@@ -7142,7 +7235,7 @@ def cmd_done(args):
             # the final verify, and running it again would only reuse every step.
             st["last_verify"] = {"t": now_iso(), "ok": True, "task": None, "quick": False, "tree": cur_tree,
                                  "fp": code_fp(store, cur_tree), "by_done": t["id"]}
-        notes += suite_hint(store, paths)
+        notes += suite_hint(store, paths) + scratch_hint(store)
         st["gaps"] = open_gaps(repo, st) + gaps
         for p, why in sorted(_KEPT_OUT.items()):
             said = "%s %s. sci keeps it out of its snapshots and commits" % (p, why)
@@ -8049,6 +8142,10 @@ def cmd_report(args):
     blocked = [t for t in st["tasks"] if t["status"] == "blocked"]
     if blocked:
         L += ["", "Open questions:"] + ["- %s: %s" % (t["id"], t.get("block_reason", "")) for t in blocked]
+    least = int(store.cfg.get("scratch_warn_mb") or 0) * 10 ** 6
+    used = scratch_use(store, least)[1] if least else ""
+    if used:
+        L += ["", "Temporary files: " + used]
     out(L)
     return 0
 

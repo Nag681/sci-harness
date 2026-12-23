@@ -57,6 +57,7 @@ sci never edits your code. It checks, records and, when asked, undoes; what it u
 | **Undo** | `restore` takes back what this task changed, to the last PASS or to its start, and saves it as a patch first. Changes outside the task's scope can be yours, so they stay. |
 | **Questions** | An agent that needs an answer from you parks the task (`task block`) and goes on with the next one. The parked task's unfinished files are put aside, so its half-written test cannot fail the next task, and they come back, still locked, when it starts again. That holds for a test the agent committed by hand, too. What can be yours (documents, notes, logs, files outside the task's scope) stays where it is. |
 | **Unfinished code** | New lines that say themselves that something is missing (`todo!()`, `is not implemented yet`, `// placeholder`) are named at once, again at the end of the plan, and in the report. |
+| **Full disk** | Builds, downloads and old runs pile up in `.sci/scratch`, which git ignores, so nobody sees it grow. From `scratch_warn_mb` (5 GB) on, `done` and the report name its largest folders, how old they are and what still uses them. sci deletes nothing there. A disk with less than 1 GB left is named with every answer, because the failures it causes look like bugs. On WSL that includes the Windows drive C:, where Linux's disk and swap are files. |
 | **Long runs** | Commands keep running in the background; `.sci/sci wait` collects them, so a tool timeout or a new session loses nothing. |
 
 </details>
@@ -216,6 +217,7 @@ Your agent runs these from the repository root as `.sci/sci <command>`; `.sci/sc
 | `check_timeout`, `verify_timeout` | `900`, `3600` | seconds before a run is stopped |
 | `check_budget` | `10` | seconds of the full verify that `check` runs early after a PASS, as long as they took last time; `done` reuses them. `0`: none |
 | `verify_budget` | `600` | seconds that slow checks of earlier tasks may add to one verify; the slowest one beyond that waits, unless this task touched its files. It runs after at most 3 tasks and in the final verify. `0`: no limit |
+| `scratch_warn_mb` | `5000` | size of `.sci/scratch` from which `done` and the report name its largest folders. `0`: never |
 | `commit` | `true` | `done` commits; `false` writes a patch instead |
 | `shell` | bash (Git Bash on Windows) | the shell for task commands: a path, `cmd`, `powershell` or `pwsh` |
 | `test_globs`, `doc_globs`, `build_globs`, `ignore_globs` | many | which files are tests, docs and build inputs, and which sci ignores |

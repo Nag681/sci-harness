@@ -38,6 +38,11 @@ were reproduced on 3.4.2 first, and each has a test.
   1.10.0. Those of Gemini CLI, Antigravity and OpenCode 1.x are checked with their documented input only.
 - New lines that say themselves that something is missing (`todo!()`, `// placeholder`) are named at `done`, at the end
   of the plan and in the report.
+- **Temporary files cannot fill the disk unnoticed.** Builds, downloads and old runs pile up in `.sci/scratch`, which git
+  ignores. From 5 GB on (`scratch_warn_mb`), `done` and the report name the largest folders, how old they are and what
+  still uses them; sci deletes nothing there. When a disk has less than 1 GB left, every answer says so, on WSL also for
+  the Windows drive that holds Linux's disk and swap: when that one is full, programs get killed although Linux reports
+  free space.
 - A running job says how long is left and what it printed last.
 - `verify_budget`: when slow checks of earlier tasks would add more than 10 minutes to a verify, the slowest ones wait,
   for 3 tasks at most. The final verify runs them all.

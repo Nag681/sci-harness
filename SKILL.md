@@ -76,7 +76,8 @@ unsure: `.sci/sci resume`.
 - `STILL RUNNING`: run `.sci/sci wait` until it is finished, and edit no files meanwhile. Put no `&`, `timeout`,
   `sleep` or `| tail` around sci commands: they run in the background by themselves and print only what matters.
 - Undo: `.sci/sci restore` (back to the last PASS), `--to start`, or `--paths <file>`. Your version is saved first.
-- Experiments: `.sci/sci run "python3 .sci/scratch/probe.py"`. Scratch files belong in `.sci/scratch/`.
+- Experiments: `.sci/sci run "python3 .sci/scratch/probe.py"`. Scratch files belong in `.sci/scratch/`;
+  delete large ones when the task is done.
 - Rust: `lock` freezes only the tests inside a source file (`#[cfg(test)]`, `#[test]`); the code stays editable.
 
 ## 4. Rules

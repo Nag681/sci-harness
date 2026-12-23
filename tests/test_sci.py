@@ -7,6 +7,7 @@ through its command line, exactly as an agent would.
 import ast
 import base64
 import contextlib
+import io
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCI = HERE.parent / "scripts" / "sci.py"
@@ -3502,6 +3504,96 @@ class TestForgiving(unittest.TestCase):
         self.assertIn(hint, sb.ok("done", "--add", "package.json", "--add", "tsconfig.json"))
         sb.write("tests/b.test.ts", "it('b', () => {});\n")
         self.assertNotIn("regress_cmd", sb.ok("done"))
+
+
+class TestDisk(unittest.TestCase):
+    """Temporary files fill the disk while nobody looks, because git ignores them; then everything fails like a bug."""
+
+    def fill(self, sb, name, mb, days=0):
+        p = sb.root / ".sci" / "scratch" / name / "out.bin"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(p), "wb") as f:
+            f.write(os.urandom(int(mb * 1e6)))
+            f.flush()
+            os.fsync(f.fileno())
+        t = time.time() - days * 86400 - 60
+        os.utime(str(p), (t, t))
+
+    def finish(self, sb, name):
+        sb.ok("task", "add", name, "--verify", "test -s .sci/scratch/data/out.bin && %s tests.test_core -q" % UT,
+              "--scope", "pkg/core.py")
+        if not sb.state().get("active"):
+            sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef %s():\n    return 1\n" % name)
+        return sb.ok("done", "-m", name, "--no-lock", "no test of its own")
+
+    def test_done_and_report_name_large_scratch_folders_and_what_uses_them(self):
+        import sci_hook
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("fetch.sh", "curl -o .sci/scratch/downloads/a.zip $1\n")
+        sb.git("add", "fetch.sh")
+        sb.git("commit", "-q", "-m", "fetch")
+        for name, mb in (("data", 4), ("old build", 3), ("downloads", 2), ("tiny", 0.01)):
+            self.fill(sb, name, mb, days=3)
+        self.assertNotIn("scratch takes", self.finish(sb, "one"))  # 9 MB is nothing
+        self.assertNotIn("Temporary files", sb.ok("report"))
+        sb.ok("config", "set", "scratch_warn_mb", "5")
+        out = self.finish(sb, "two")
+        self.assertRegex(out, r"note: \.sci/scratch takes 9 MB: data 4 MB \(a check uses it, unchanged for 3 days\), old build 3 MB "
+                              r"\(unchanged for 3 days\), downloads 2 MB \(named in fetch\.sh, unchanged for 3 days\)\. sci deletes "
+                              r"nothing there\. Delete what you do not need any more, for example: rm -r '\.sci/scratch/old build'")
+        self.assertIsNone(sci_hook.destructive_reason("rm -r '.sci/scratch/old build'"))
+        self.assertIsNone(sci_hook.destructive_reason("rm -r .sci/scratch/old"))
+        self.assertIn("Temporary files: .sci/scratch takes 9 MB", sb.ok("report"))
+        self.assertNotIn("scratch takes", self.finish(sb, "three"))  # said once
+        self.fill(sb, "new", 6)
+        out = self.finish(sb, "four")  # and again when it has grown by half
+        self.assertIn(".sci/scratch takes 15 MB: new 6 MB, data 4 MB", out)
+        for name in ("new", "old build", "downloads"):
+            shutil.rmtree(str(sb.root / ".sci" / "scratch" / name))
+        self.assertNotIn("scratch takes", self.finish(sb, "five"))
+        self.fill(sb, "new", 3)
+        out = self.finish(sb, "six")  # measured from the clean-up on, not from the old peak
+        self.assertRegex(out, r"scratch takes 7 MB: data 4 MB \(.*?\), new 3 MB\. .* any more\.\n")
+        sb.ok("config", "set", "scratch_warn_mb", "0")
+        self.assertNotIn("Temporary files", sb.ok("report"))
+
+    def test_sizes_count_a_file_with_two_names_once_and_follow_no_link(self):
+        with tempfile.TemporaryDirectory() as d:
+            deep = Path(d, "a", "deep")
+            deep.mkdir(parents=True)
+            Path(d, "b").mkdir()
+            (deep / "x.bin").write_bytes(os.urandom(300000))
+            if not WINDOWS:
+                os.link(str(deep / "x.bin"), str(Path(d, "b", "x.bin")))
+                os.symlink(str(deep), str(Path(d, "b", "link")))
+            rows, whole = sci.entry_sizes(d)
+            self.assertTrue(whole)
+            self.assertTrue(290000 < sum(r[0] for r in rows) < 400000, rows)
+            self.assertEqual(sci.entry_sizes(d, secs=-1), ([], False))
+        self.assertEqual(sci.entry_sizes(d), ([], True))  # no such folder
+
+    def test_an_almost_full_disk_is_named_on_wsl_also_the_windows_drive(self):
+        sb = Sandbox(self)
+        sb.init()
+        store = sci.Store(sci.Repo(sb.root))
+        store.load()
+        free = {}
+        wsl = types.SimpleNamespace(release="5.15.0.1-microsoft-standard-WSL2")
+        with mock.patch.object(sci.shutil, "disk_usage", lambda d: types.SimpleNamespace(free=free.get(d, 5e10))), \
+                mock.patch.object(sci.os, "uname", lambda: wsl, create=True), \
+                mock.patch.object(sci.os.path, "ismount", lambda d: d == "/mnt/c"):
+            self.assertEqual(sci.low_disk(store), [])
+            free["/mnt/c"] = 4e6  # Linux itself still reports 50 GB
+            self.assertRegex(sci.low_disk(store)[0], r"^DISK ALMOST FULL: the Windows drive C:.* has 4 MB left\.")
+            free[str(store.repo.root)] = 3e8
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                sci.footer(store)
+            lines = said.getvalue().splitlines()
+            self.assertRegex(lines[0], r"^DISK ALMOST FULL: this disk has 0\.3 GB left\.")
+            self.assertEqual(lines[-1], sci.anchor_line(store.st))  # what to do next stays last
 
 
 class TestUnfinished(unittest.TestCase):
