@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "3.4.2"
+VERSION = "3.5.0"
 REGIONS_V = 3  # how sci cuts Rust test regions (see rust_test_spans)
 SD = ".sci"
 SCHEMA = 1
@@ -7895,7 +7895,8 @@ NUMBERS
 INSPECT
   out [RUN] [--grep PAT] [--tail N] [--lines A:B]   read a saved log
   log [-n N] | review | report | baseline [--cmd ..] | pause | unpause
-  config [set KEY VALUE | add KEY ITEM | remove KEY ITEM]   e.g. config add ignore_globs "build/**"
+  config [set KEY VALUE | add KEY ITEM | remove KEY ITEM]   e.g. config add ignore_globs "build/**";
+                                  config set autopilot true: with sci's hooks, go on while tasks are open
 """ % (VERSION, PY_HINT)
 
 

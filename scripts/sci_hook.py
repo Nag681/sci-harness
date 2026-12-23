@@ -418,7 +418,7 @@ def keep_going(root, st, failed=False):
         pass
     return ("[sci autopilot] The objective is not finished. NEXT: %s  If you need the human, run "
             "`.sci/sci task block <ID> --reason \"<question>\"`, go on with another task, and stop only when none is "
-            "left." % st.get("next", ""))
+            "left. If the human told you to stop: `.sci/sci config set autopilot false`." % st.get("next", ""))
 
 
 def main(argv):

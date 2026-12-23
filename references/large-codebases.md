@@ -37,7 +37,8 @@ rediscovering the same facts after every compaction.
 - No new abstraction layers, no drive-by refactors, no reformatting of untouched code.
 - Signature changes: `.sci/sci find <name>` lists every caller. All of them belong in the task
   scope (`.sci/sci task scope <glob>`), and every caller must be updated in the same task.
-- Keep each step runnable: change, `.sci/sci check`, next change. A PASS saves a restore point.
+- Keep each step runnable: change, `.sci/sci check`, next change. A PASS saves a restore point. It also runs the
+  quick checks of earlier tasks (`check_budget`, 10 s), so you see at once what a change broke elsewhere.
 - Keep the diff small. sci warns above 400 changed lines; split the task instead of pushing on.
 
 ## 4. Builds and environments
@@ -62,6 +63,10 @@ rediscovering the same facts after every compaction.
   runs every test (`--no-fail-fast` for cargo).
 - Slow suites: enroll the relevant subset instead, `.sci/sci baseline --cmd "pytest -q tests/heat"`,
   and leave the full suite to the human or CI.
+- A project that had no tests at `init` has no suite in `verify`. Once it has some, set one:
+  `.sci/sci config set regress_cmd "<command>"`.
+- Slow checks of earlier tasks: when they would add more than `verify_budget` (600 s) to one verify, the slowest
+  wait, unless this task touched their files. They run after at most 3 tasks and in the final verify.
 - After a failed verify, `check` reruns only the tests that failed (pytest, unittest, cargo test) or the
   test files that failed (jest, vitest, `node --test`, `bun test`).
 - `.sci/sci out <run> --grep <pattern>` reads long logs.
@@ -82,6 +87,8 @@ Rust:
 - Targeted checks: `cargo test -q --lib parser::tests` (a module's unit tests),
   `cargo test -q --test cli` (the integration test `tests/cli.rs`), `cargo test -q -p engine` (one crate of a
   workspace). Find code with `.sci/sci find <fn|struct|trait>`; `impl` blocks count as definitions.
+- A new `src/x.rs` needs its `mod x;` line: without it cargo never compiles the file and its tests never run. sci says
+  `NOT COMPILED` then.
 - Unit tests in `#[cfg(test)] mod tests` live inside the source file. `lock` locks only those tests
   (and `#[test]` functions, `proptest!` blocks); the code around them stays editable, and new tests may be
   added. After `done` they are protected like test files. `restore --paths src/x.rs` puts back just the
@@ -100,4 +107,5 @@ JavaScript/TypeScript:
   output.
 - Snapshot files (`__snapshots__/`, `*.snap`) are tests: updating them to make a test pass needs
   `unlock`, like editing an assertion.
-- Type checking is a check too: `npx tsc --noEmit && npx vitest run src/cart.test.ts`.
+- jest, vitest and node run TypeScript without checking its types. Let the suite check them:
+  `.sci/sci config set regress_cmd "npx tsc --noEmit && npm test --silent"`.

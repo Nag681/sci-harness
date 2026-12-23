@@ -5,16 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.5.0] - 2026-12-23
+
+Made for long sessions with small models: what gets lost when a conversation is summarized, work that falls between
+two tasks, checks that pass without testing anything, and states in which following the advice led nowhere. The fixes
+were reproduced on 3.4.2 first, and each has a test.
+
+### Security
+- A cloned repository can bring its own `.sci/` folder, with a program, commands and text for the agent. The first
+  command of a session is now the skill's own copy, which refuses such a folder: `init` moves it into the git directory
+  and starts a fresh plan, `init --adopt` keeps it. The hooks read only the copy of the plan that sci keeps in the git
+  directory.
+- Untracked files that hold keys (`.env`, `id_rsa`, a text note with a key in it) enter no restore point and no commit,
+  and `done` refuses a change that contains a key (`--allow-secret "<why>"` for test data).
+- The installer keeps the permissions of the settings files it changes, and writes through a symlinked one.
+
+### Added
+- **The human's own words.** What they ask for is kept word for word (`request`), shown by `resume` after every summary
+  and compared with the work at the end. With the hooks on, it is saved by itself.
+- **The whole state after a compaction.** With the hooks on, Claude Code, Codex, OpenCode and pi give it to the agent
+  at once, instead of a hint to look it up. pi has hooks now (`scripts/pi_extension.mjs`).
+- **An early warning.** When a task's own test passes, `check` also runs the quick checks of earlier tasks (10 seconds,
+  `check_budget`), first those whose files the change touches. A break shows at the step that caused it, and `done`
+  reuses the runs.
+- **`done` does what is missing.** It locks the tests, runs the full verify if these files have not passed one, commits
+  and starts the next task.
+- **Questions make room.** `task block` puts the unfinished files aside when another task starts, and brings them back,
+  still locked and merged with what happened since, when the task goes on.
+- **`autopilot`** works in pi, OpenCode 2.x, Claude Code, Codex and Gemini CLI too: an agent that stops while tasks are
+  open is told the next step. pi also tries again after a failed request. Off by default.
+- New lines that say themselves that something is missing (`todo!()`, `// placeholder`) are named at `done`, at the end
+  of the plan and in the report.
+- A running job says how long is left and what it printed last.
+- `verify_budget`: when slow checks of earlier tasks would add more than 10 minutes to a verify, the slowest ones wait,
+  for 3 tasks at most. The final verify runs them all.
+- Calls that agents get almost right are understood, such as `done "feat: x"`, `check T3` or `help golden`.
+
+### Fixed
+- A check that ran no test passed, for example `cargo test` with a name that matches nothing. So did one whose failing
+  tests were hidden by `| tail`, `|| true` or a later command. And a runner that finds no test and exits with an error
+  counted as a failed fix. The first two now fail and say why; the last is no strike.
+- Rust: tests in a new file that no `mod` line declares never run, and nothing said so.
+- After `task block`, the half-written test failed the suite of every other task. When the task went on, its lock was
+  gone, and its commit held only what had changed since.
+- `restore` also put back files outside the task, which can be the human's, and deleted their notes. The patch it saved
+  did not always apply, and lost bytes of files that are not UTF-8.
+- A check that rewrites a tracked file was to be run again, forever. The second time in a row, sci now says how to end
+  that.
+- In a locked test, `from math import sqrt` could become `from fake import sqrt`. An import may still name more things.
+- Changing the suite (`regress_cmd`), or recording a baseline again with more known failures, is listed for the human. A
+  test that failed before the work began is excused only until it passes.
+- `lock` accepted a changed test that was already locked. Changing the verify command kept the old PASS.
+- Copies of locked tests and reference outputs also live in the git directory, so they outlast a deleted `.sci/`.
+- The human's own notes and stray logs no longer block `done`, and stay out of the commit.
+- sci commands that ran at the same time reported each other's saves as edits by hand.
+- The result of a command that asks a server (a URL in it) was reused as if only the code mattered.
 
 ### Changed
-- The README is a landing page: a headline and the one-line install at the top, the four slips Sci-Harness
-  catches, switching agents mid-job (another agent in the same folder picks up the same plan, locked checks and
-  ruled-out causes, even a test run that was still going), and everything else it does: the list of every rule
-  the agent bent, questions that do not stop the job, test runs that outlive the agent, numerical results saved
-  before a change, undo, and one commit per step. Every line was checked against what sci does, and three now say
-  it more exactly: after STOP the agent must test the cause and the report says when it did not, sci skips checks
-  that passed on the same code, and sci itself never sends code anywhere.
+- Faster. A command such as `now` takes 60 ms instead of 95, a `check` after an edit 0.24 s instead of 0.34, and 0.57 s
+  instead of 0.87 with 60,000 files.
+- `verify` runs each test once even when several checks name it, starts with the cheap ones, and reuses a PASS in more
+  cases, for example when a check sets variables or changes folder.
+- `SKILL.md` is half as long, in the order an agent needs it. Details moved to the references and to `help`.
+- The README is a landing page: a headline and the one-line install at the top, the four slips Sci-Harness catches,
+  switching agents halfway, and everything else it does. Every line was checked against what sci does.
 
 ## [3.4.2] - 2026-11-22
 

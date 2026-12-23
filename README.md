@@ -20,10 +20,10 @@ slip costs one step, not the whole job.
 
 | Without Sci&#8209;Harness | With Sci&#8209;Harness |
 | --- | --- |
-| ❌ **It forgets the plan.** Long chats get trimmed, and the details go with them. | ✅ **The plan is written down.** After any break, your agent, or a different one, picks up where it left off. |
+| ❌ **It forgets the plan.** Long chats get trimmed, and the details go with them. | ✅ **The plan is written down, and so are your words.** After any break, your agent, or a different one, picks up where it left off. |
 | ❌ **It fakes the fix.** When a check fails, it quietly makes the check easier. | ✅ **The checks are locked.** Making one easier counts as a failure. Changing one takes a reason, and you see it. |
 | ❌ **It goes in circles.** The same broken fix, again and again. | ✅ **Three misses, then it stops.** It must test what is really wrong before it tries again. If it skips that, you're told. |
-| ❌ **It breaks what worked.** A new change quietly undoes an old one. | ✅ **Every step is re-checked.** Old features are tested again before anything is saved. |
+| ❌ **It breaks what worked.** A new change quietly undoes an old one. | ✅ **Old work is re-checked.** Finished features are tested again along the way, so a break shows up early, and every one of them before the job counts as done. |
 
 ## Out of usage? Switch agents and keep going.
 
@@ -34,13 +34,14 @@ re-explaining. Claude Code to Codex, Gemini CLI to OpenCode, and back again.
 ## Everything else you get
 
 - 🧾 **Every bent rule on the record.** The final report lists each one, so you know exactly where to look.
+- 🔍 **Nothing left out in silence.** If its own code says that something is missing, the report tells you.
 - 🙋 **Questions don't stall the job.** When something is unclear, it asks you and carries on with the rest.
 - ⏳ **Slow tests are safe.** A long test run keeps going even if your agent times out or closes.
 - 🔢 **Careful with numbers.** Key results are saved before a change, and any that move are caught.
 - ↩️ **Easy undo.** It goes back to the last good point in one step, and every failed fix is kept.
 - 🧹 **A clean history.** One commit per finished step, saying what was checked. Its own notes stay out of it.
 - 📋 **Fine for messy projects.** Old problems are noted first, so only new ones count.
-- ⚡ **Barely slower.** It runs only the current step's test, and skips checks that already passed on the same code.
+- ⚡ **Barely slower.** It runs the current step's test and the quick ones from before, and skips checks that already passed on the same code.
 
 | 💬 No coding needed | 🔒 Stays on your computer | 🆓 Free and open source |
 | :---: | :---: | :---: |

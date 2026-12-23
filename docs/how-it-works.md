@@ -13,7 +13,7 @@ The skill is called `sci`. Your agent runs its tool, `.sci/sci`, in your reposit
 
 | Part | Its job |
 | --- | --- |
-| **Notebook** · `.sci/` | The goal, the tasks, every result, every ruled-out cause. Survives any compaction. |
+| **Notebook** · `.sci/` | What you asked for in your own words, the tasks, every result, every ruled-out cause. Survives any compaction. |
 | **Referee** · `.sci/sci` | Runs your tests, refuses shortcuts and ends every answer with one `NEXT:` step. |
 | **Rulebook** · [`SKILL.md`](../SKILL.md) | Trust the referee over memory, never weaken a test, stop guessing after 3 misses. |
 
@@ -27,28 +27,36 @@ flowchart LR
     K -- "1 or 2" --> E
     K -- "3" --> H["STOP<br>guess, experiment"]
     H --> E
-    C -- "PASS" --> V{"verify"}
+    C -- "PASS" --> V{"done:<br>verify everything"}
     V -- "FAIL" --> E
-    V -- "PASS" --> D["done<br>one commit"]
+    V -- "PASS" --> D["one commit"]
     D --> S
 ```
 
-sci never edits your code. It checks, records and, when asked, undoes; every attempt is saved as a patch first.
+sci never edits your code. It checks, records and, when asked, undoes; what it undoes is saved first.
 
 <details>
 <summary><b>The rules in detail</b></summary>
 
 | Rule | What it means |
 | --- | --- |
+| **Your words** | The agent saves what you ask for, word for word, and `resume` shows it after every compaction. With the [hooks](#optional-hooks) this happens by itself. The plan is only finished when the agent has compared the work with it. |
 | **Test first** | For new behavior the first `check` must FAIL. For a refactor it must PASS. |
+| **A PASS that proves nothing** | A check that ran no test never passes (`NO TEST RAN`), and is no failed fix either. A check also fails when its output reports failed tests while its exit code says success, as after `\| tail`, `\|\| true` or a later command. A new Rust file that no `mod` line names is reported: cargo never compiles it. |
 | **Lock** | `lock` records the acceptance tests (in Rust, just the tests inside a source file). Any change to them fails every check. A test that must follow an intended change is freed with `unlock --reason`, and the reason goes on your review list. |
 | **Guard** | Every check also confirms that no finished task's test changed and no test was weakened: a new skip or `#[ignore]`, a deleted assert, `assert True`, a looser tolerance, a changed expected number. |
-| **Strikes** | A failed check after a code change, once the test is locked. Reruns of unchanged code and guard-only failures are not strikes. |
+| **Strikes** | A failed check after a code change, once the test is locked. Reruns of unchanged code, guard-only failures and early warnings are not strikes. |
 | **STOP** | After 3 strikes the agent writes at least 2 hypotheses and runs an experiment through sci before it may edit code. After 6, it starts over a different way or asks you. Ruled-out causes stay listed for later tasks. Code changed while STOP is on is not blocked, but `report` counts it for you. |
-| **Hand edits** | `.sci/state.json` and `.sci/config.json` change only through sci commands. When either was edited by hand, sci warns and puts the changed fields (`T2.strikes`, `ignore_globs`) on your review list. |
-| **Verify** | The guard, the build, this task's test, every finished task's test, saved reference outputs and your whole suite. Only failures that are not in the baseline count. Steps that passed on identical code are reused. |
+| **Hand edits** | `.sci/state.json` and `.sci/config.json` change only through sci commands. When either was edited by hand, sci warns and puts the changed fields (`T2.strikes`, `ignore_globs`) on your review list. An edited reference output is put back. |
+| **The bar itself** | A changed test suite, a baseline recorded again with more known failures and a loosened tolerance go on your review list. A test that failed before the work began is excused only until it passes. |
+| **Verify** | The guard, the build, this task's test, every finished task's test, saved reference outputs and your whole suite. Only failures that are not in the baseline count. Steps that passed on identical code are reused, and one run serves two tasks whose checks run the same tests. |
+| **Early warning** | When this task's test passes, `check` also runs the quick part of the full verify (10 seconds, `check_budget`), first the tests of finished tasks whose files this change touches. So a broken feature shows at the step that broke it, and a restore point is a state where those tests passed too. It counts as a failed fix only once `done` fails on it as well. On unchanged code `done` reuses these runs. |
+| **Slow checks** | When checks of earlier tasks would add more than `verify_budget` (10 minutes) to one verify, the slowest wait, unless this task touched their files. They run after at most 3 tasks, and all of them in the final verify. |
 | **Rerun what failed** | After a failed verify, `check` reruns just the failing tests (pytest, unittest, cargo, jest, vitest, `node --test`). |
-| **Done** | Commits only the task's files, as `[T1]`, after a verify on the current files. Comment or doc edits after verify are fine. |
+| **Done** | Locks the tests and runs the full verify if either is still missing, commits only the task's files, as `[T1]`, and starts the next task. Without a PASS on exactly these files there is no commit. It refuses debugger statements, files outside the scope and anything that looks like a key. Stray logs and backup copies stay out of the commit. |
+| **Undo** | `restore` takes back what this task changed, to the last PASS or to its start, and saves it as a patch first. Changes outside the task's scope can be yours, so they stay. |
+| **Questions** | An agent that needs an answer from you parks the task (`task block`) and goes on with the next one. The parked task's unfinished files are put aside, so its half-written test cannot fail the next task, and they come back, still locked, when it starts again. |
+| **Unfinished code** | New lines that say themselves that something is missing (`todo!()`, `is not implemented yet`, `// placeholder`) are named at once, again at the end of the plan, and in the report. |
 | **Long runs** | Commands keep running in the background; `.sci/sci wait` collects them, so a tool timeout or a new session loses nothing. |
 
 </details>
@@ -62,17 +70,19 @@ sci never edits your code. It checks, records and, when asked, undoes; every att
   ctest, jest, vitest, TAP, Maven, Gradle, dotnet, RSpec and PHPUnit.
 - **Already-failing tests are fine.** `baseline` records them; only new failures count.
 - **Big repositories.** About 0.6 s of overhead per check on 60,000 files.
-- **Slow suites.** Runs continue in the background, and nothing that passed on identical code runs twice.
-- **Small models.** One clear `NEXT:` step after every command, so a small model always knows what to do.
+- **Slow suites.** Runs continue in the background, say how long is left, and nothing that passed on identical code
+  runs twice.
+- **Small models.** One clear `NEXT:` step after every command, so a small model always knows what to do. What it
+  tends to forget, sci does itself or says at the moment it matters.
 
 ## FAQ
 
 <details>
 <summary><b>Will it slow my agent down?</b></summary>
 
-Rarely. A check runs only the task's own test, plus whatever the last verify failed on. Passing steps on
-unchanged code are reused, a test can be unlocked for an intended change at no strike, and edits to docs or
-comments after a verify need no new one.
+Rarely. A check runs the task's own test and, when that passes, up to 10 seconds of the checks of earlier tasks, which
+`done` then need not repeat. Passing steps on unchanged code are reused, a test can be unlocked for an intended change
+at no strike, and edits to docs or comments after a verify need no new one.
 
 </details>
 
@@ -110,7 +120,18 @@ No. sci is a local script with no network access. Only the installer downloads t
 <summary><b>What does it do with git?</b></summary>
 
 When a task is done, sci commits that task's files (`.sci/sci config set commit false` writes a patch instead).
-Restore points live under `refs/sci/`. sci never pushes.
+Restore points live under `refs/sci/`. Untracked files that hold keys (`.env`, `id_rsa`, a text file with a key in
+it) go into neither. sci never pushes.
+
+</details>
+
+<details>
+<summary><b>Can it work through the night?</b></summary>
+
+Yes. Install the [hooks](#optional-hooks) and tell your agent to run `.sci/sci config set autopilot true`. When it wants
+to stop while tasks are open, it is told the next step and goes on. After two stops without progress it is left alone.
+To end it, interrupt the agent, or tell it to switch `autopilot` off.
+In pi it also tries again after a failed request, such as a usage limit or a lost connection, for about ten hours.
 
 </details>
 
@@ -149,17 +170,18 @@ Your agent runs these from the repository root as `.sci/sci <command>`; `.sci/sc
 
 | Command | What it does |
 | --- | --- |
-| `resume` | the goal, the tasks, the active task, ruled-out causes, notes and `NEXT:` |
+| `resume` | the goal, your words, the tasks, the active task and its changed files, ruled-out causes, notes and `NEXT:` |
 | `init --objective "..."` | sets up `.sci/` (run once, as `python3 <skill folder>/scripts/sci.py init`) |
+| `request -`, `request` | saves what you asked for, from standard input; lists it |
 | `task add "title" --verify "cmd" --scope PATH` | adds a task; `--inv`, `--dep` and `--why` add invariants, dependencies and context |
 | `task start [ID]`, `task block ID --reason "..."`, `task scope GLOB` | starts a task; parks one with a question; widens its files |
 | `map`, `find NAME` | a repository overview; definitions and uses of a name |
 | `note "fact" --kind code`, `now "..."` | saves what the agent learned; what it is doing right now |
-| `check` | runs the task's test and what the last verify failed on; counts strikes |
+| `check` | runs the task's test and what failed last; after a PASS also the quick checks of earlier tasks; counts strikes |
 | `lock`, `unlock FILE --reason "..."` | freezes the acceptance tests; frees one, for your review |
 | `verify` | the full gate (`--quick`: guard, build and the task's test; `--fresh`: reuse nothing) |
-| `done -m "summary"` | commits the task's files and protects its tests |
-| `restore` | undoes to the last PASS, `--to start`, or `--paths FILE` |
+| `done -m "summary"` | locks and verifies if needed, commits the task's files, protects its tests, starts the next task |
+| `restore` | undoes this task's changes: to the last PASS, `--to start`, or `--paths FILE`; `--all` includes files outside its scope |
 | `run "cmd"`, `hyp add/refute/confirm` | an experiment logged as evidence; a guess and its verdict |
 | `wait`, `cancel` | collects or stops a background run |
 | `golden add NAME --cmd "cmd"`, `order` | saved reference outputs; convergence order of numerical code |
@@ -182,11 +204,12 @@ Your agent runs these from the repository root as `.sci/sci <command>`; `.sci/sc
 | `build_cmd` | none | rebuilds when a file matching `build_globs` changes (e.g. `maturin develop`) |
 | `background`, `wait_secs` | `true`, `100` | background runs; seconds before `STILL RUNNING` |
 | `check_timeout`, `verify_timeout` | `900`, `3600` | seconds before a run is stopped |
+| `check_budget` | `10` | seconds of the full verify that `check` runs early after a PASS, as long as they took last time; `done` reuses them. `0`: none |
 | `verify_budget` | `600` | seconds that slow checks of earlier tasks may add to one verify; the slowest one beyond that waits, unless this task touched its files. It runs after at most 3 tasks and in the final verify. `0`: no limit |
 | `commit` | `true` | `done` commits; `false` writes a patch instead |
 | `shell` | bash (Git Bash on Windows) | the shell for task commands: a path, `cmd`, `powershell` or `pwsh` |
 | `test_globs`, `doc_globs`, `build_globs`, `ignore_globs` | many | which files are tests, docs and build inputs, and which sci ignores |
-| `autopilot` | `false` | with the Antigravity hooks, asks the agent to continue while tasks remain |
+| `autopilot` | `false` | with the hooks, the agent goes on while tasks are open |
 
 </details>
 
@@ -237,7 +260,7 @@ The skill lives in `~/.local/share/agent-skills/sci`, and each agent gets a link
 | Gemini CLI | `~/.agents/skills/` | `~/.gemini/settings.json` |
 | Antigravity | `~/.gemini/config/plugins/sci/` | the plugin's `hooks.json` |
 | OpenCode | `~/.agents/skills/` | the plugin `~/.config/opencode/plugins/sci.js` ² |
-| pi | `~/.agents/skills/` | |
+| pi | `~/.agents/skills/` | the extension `~/.pi/agent/extensions/sci.js` |
 | anything else | `--target <dir>` | |
 
 Anything in the way that the installer did not put there is moved to `~/.local/share/agent-skills/backups/`,
@@ -245,9 +268,9 @@ never deleted. Restart running agents after installing.
 
 ¹ Current Codex runs hooks unless its `config.toml` has `[features] hooks = false`; older versions need `hooks = true` there.
 
-² OpenCode has plugins instead of hook commands. The plugin file imports `scripts/opencode_plugin.mjs` from the
-installed skill, which works with OpenCode 1.18.29 and newer, including 2.x. Restart OpenCode (on 2.x:
-`opencode service restart`) after turning the hooks on or off.
+² OpenCode has plugins and pi has extensions instead of hook commands. The file imports `scripts/opencode_plugin.mjs` or
+`scripts/pi_extension.mjs` from the installed skill. The plugin works with OpenCode 1.18.29 and newer, including 2.x.
+Restart OpenCode (on 2.x: `opencode service restart`) after turning the hooks on or off.
 
 </details>
 
@@ -259,11 +282,12 @@ Off unless you install with `--hooks`, and inactive outside repositories that us
 
 | When | What happens |
 | --- | --- |
-| a session starts, or (Claude Code, Antigravity) the context was summarized | the agent is told where the plan is and what to do next |
-| every model request (OpenCode) | the same briefing is part of the system prompt, so compaction cannot drop it |
-| each message you send (Antigravity: each step) | a one-line reminder: goal, progress, active task, last check, next step |
+| a session starts (Antigravity: also after a summary) | the agent is told where the plan is and what to do next |
+| the context was summarized (Claude Code, Codex, OpenCode, pi) | the agent gets the whole state of the work, as `resume` prints it, before it does anything else |
+| you send a message | your words are saved (not in Antigravity). Claude Code, Codex and Gemini CLI also give the agent a one-line reminder: goal, progress, active task, last check, next step (Antigravity: at each step) |
 | before a shell command | commands that destroy work, such as `git reset --hard` and `git clean`, are blocked (the agent is told why and what to use instead) |
-| Antigravity stops | with `autopilot` on, the agent is asked to continue while tasks remain |
+| after 40 tool calls (OpenCode, pi) | one line, only when files changed without a check or without an active task |
+| the agent wants to stop | with `autopilot` on, it is told the next step and goes on while tasks are open |
 
 The hooks never approve anything on their own; your agent's permission settings still apply.
 
@@ -274,7 +298,7 @@ The hooks never approve anything on their own; your agent's permission settings 
 
 | Path | Holds |
 | --- | --- |
-| `sci`, `sci.py` | the referee, copied in by `init` |
+| `sci`, `sci.py`, `run.py` | the referee, copied in by `init`, and what starts it |
 | `state.json`, `config.json` | the plan (goal, tasks, locks, guesses, notes) and the settings |
 | `HANDOFF.md` | a readable summary, rewritten after every change |
 | `events.jsonl` | a diary of everything that happened |
@@ -282,8 +306,8 @@ The hooks never approve anything on their own; your agent's permission settings 
 | `attempts/` | failed and undone attempts, as patches |
 | `golden/`, `scratch/` | saved reference outputs; the agent's experiments |
 
-`.sci/` is listed in `.git/info/exclude`, so it is never committed, and a backup of the plan lives inside
-`.git/`.
+`.sci/` is listed in `.git/info/exclude`, so it is never committed. A backup of the plan, what you asked for,
+and copies of the locked tests and reference outputs live inside `.git/`, so they outlast a deleted `.sci/`.
 
 </details>
 

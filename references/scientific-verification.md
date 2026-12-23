@@ -4,7 +4,17 @@ Copy a template, replace the placeholders (`solve`, `exact`, `step`, ...) with t
 functions, and match the project's test style (pytest or unittest). Put derivation scripts in
 `.sci/scratch/` and run them with `.sci/sci run`.
 
-## 1. Pick the right check
+## 1. Before the first change
+
+- Find the unit system and the conventions (SI or nondimensional, degrees or radians, array order, grid staggering,
+  signs) and save them: `.sci/sci note "<fact>" --kind units`.
+- Capture today's numbers with a golden output (section 6) or a test of what the code does now. A refactor must keep
+  them within rtol 1e-12.
+- Give each task its invariants (`--inv`) and a test for each: conservation, symmetry, positivity, bounds, order of
+  accuracy, an analytic or manufactured solution.
+- Tolerances come from analysis or a script (section 7), never from loosening until green. Fix random seeds.
+
+Then pick the check:
 
 | The task... | Verify with |
 | --- | --- |
