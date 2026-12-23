@@ -84,7 +84,7 @@ were reproduced on 3.4.2 first, and each has a test.
 - `SKILL.md` is half as long, in the order an agent needs it. Details moved to the references and to `help`.
 - The README is a landing page: a headline and the one-line install at the top, the four slips Sci-Harness catches,
   switching agents halfway, and everything else it does. Every line was checked against what sci does.
-- The README names the research behind this version: 15 papers from 2026, with what each one showed.
+- The README ends with the three papers whose ideas sci uses.
 
 ## [3.4.2] - 2026-11-22
 

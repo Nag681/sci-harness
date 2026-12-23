@@ -7192,7 +7192,7 @@ def locked_targets(st, t):
 
 
 def tried_lines(st, t):
-    """What a fresh start must not repeat. Starting over helps an agent only when it knows how the last try failed."""
+    """What a fresh start must not repeat: the causes already ruled out, and how each attempt ended."""
     L = ["  %s was tested and is false: %s (%s)" % (h["id"], trunc(h["text"], 110), trunc(h.get("evidence", ""), 90))
          for h in hyps_for(st, t["id"], "refuted")[-5:]]
     L += ["  %s is confirmed: %s" % (h["id"], trunc(h["text"], 140)) for h in hyps_for(st, t["id"], "confirmed")[-3:]]
