@@ -1,6 +1,7 @@
 # How Sci-Harness works
 
-The [README](../README.md) says what Sci-Harness does for you. This guide shows how it does it: the rules the
+The [README](../README.md) says what Sci-Harness does for you, and names
+[the research](../README.md#built-on-research-not-on-guesses) behind it. This guide shows how it does it: the rules the
 agent works under, and the full reference.
 
 **Contents:** [How it works](#how-it-works) · [Built for real projects](#built-for-real-projects) · [FAQ](#faq) ·
