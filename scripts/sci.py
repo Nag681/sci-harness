@@ -5040,12 +5040,17 @@ def committed_tests(store, t, now_tree):
 
 
 def put_aside(store, t):
-    """Take the unfinished files of parked task `t` out of the working tree. Files outside its scope stay: they can be
-    the human's. Returns lines to print."""
-    repo = store.repo
-    tree = snapshot(repo, store.cfg)[0]
+    """Take the unfinished files of parked task `t` out of the working tree. What can be the human's stays: files outside
+    its scope and, unless its scope names them, documents, notes, logs and untracked files from before the task. Returns
+    lines to print."""
+    repo, cfg = store.repo, store.cfg
+    tree = snapshot(repo, cfg)[0]
     base = unfinished(store, t, tree)
-    mine = sorted(set(base) - set(not_of_task(store, t, sorted(base))))
+    tracked, before = tracked_set(repo), set(t.get("preexisting_untracked") or [])
+    theirs = set(not_of_task(store, t, sorted(base))) | set(
+        p for p in base if not match_any(p, t["scope"]) and not is_test(p, cfg) and (is_doc(p, cfg) or (
+            p not in tracked and (p in before or LOOSE_TEXT_RE.match(p) or LEFTOVER_RE.search(p)))))
+    mine = sorted(set(base) - theirs)
     t["parked"] = {"tree": tree, "base": base, "aside": mine}
     if not mine:
         return []

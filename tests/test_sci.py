@@ -401,6 +401,33 @@ class TestParkedTasks(unittest.TestCase):
         self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(),
                          ["demo.py", "pkg/two.py", "tests/test_two.py"])
 
+    def test_what_can_be_the_humans_stays_when_the_task_has_no_scope(self):
+        """Their notes and their edit of the README were gone from the folder until the parked task went on."""
+        sb = Sandbox(self)
+        sb.write("README.md", "hello\n")
+        sb.git("add", "README.md")
+        sb.git("commit", "-q", "-m", "readme")
+        sb.write("prices.csv", "1\n")
+        sb.init()
+        sb.ok("task", "add", "one", "--verify", "true")
+        sb.ok("task", "add", "two", "--verify", "true", "--scope", "pkg/two.py")
+        sb.ok("task", "start")
+        theirs = {"README.md": "hello, by me\n", "ideas.md": "ideas\n", "plan.txt": "a plan\n", "run.log": "ok\n",
+                  "prices.csv": "1\n2\n"}
+        for name, text in theirs.items():
+            sb.write(name, text)
+        sb.write("pkg/one.py", "ONE = 1\n")
+        sb.ok("task", "block", "T1", "--reason", "which one?")
+        self.assertIn("Put aside until T1 starts again (its unfinished files): pkg/one.py\n", sb.ok("task", "start"))
+        self.assertEqual({name: sb.read(name) for name in theirs}, theirs)
+        sb.write("pkg/two.py", "TWO = 2\n")
+        sb.ok("done", "-m", "feat: two")
+        self.assertEqual(sb.git("show", "--format=", "--name-only", "HEAD").split(), ["pkg/two.py"])
+        sb.ok("task", "unblock", "T1", "--answer", "the first")
+        sb.ok("task", "start")
+        self.assertEqual({name: sb.read(name) for name in theirs}, theirs)
+        self.assertEqual(sb.read("pkg/one.py"), "ONE = 1\n")
+
     def test_work_from_before_the_question_is_in_the_commit(self):
         """The commit held only what changed after the answer, and said DONE."""
         sb = Sandbox(self)
