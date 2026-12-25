@@ -3843,7 +3843,7 @@ def render_handoff(st, cfg, asked=()):
         L += ["", "## Open hypotheses"] + ["- %s [%s] %s" % (h["id"], h.get("task") or "-", h["text"]) for h in opn]
     notes = [n for n in st["notes"] if not n.get("dropped")]
     if notes:
-        L += ["", "## Notes"] + ["- N%d [%s] %s" % (n["id"], n["kind"], n["text"]) for n in notes]
+        L += ["", "## Notes"] + ["- N%s [%s] %s" % (n["id"], n["kind"], n["text"]) for n in notes]
     if st["goldens"]:
         L += ["", "## Golden outputs"]
         for name, g in sorted(st["goldens"].items()):
@@ -5104,11 +5104,13 @@ def cmd_resume(args):
         L += ["OPEN HYPOTHESES: " + "; ".join("%s %s" % (x["id"], trunc(x["text"], 60)) for x in opn[-4:])]
     notes = [n for n in st["notes"] if not n.get("dropped")]
     if notes:
-        L.append("NOTES (%d; all in .sci/HANDOFF.md):" % len(notes))
-        pri = [n for n in notes if n["kind"] in ("units", "decision", "gotcha", "env")]
-        rest = [n for n in notes if n not in pri]
-        for n in (pri + rest[::-1])[:14]:
-            L.append("  N%d [%s] %s" % (n["id"], n["kind"], trunc(n["text"], 150)))
+        # A newer decision replaces an older one; facts about the project itself (env, units) stay true: four of them always.
+        keep, new = [n for n in notes[::-1] if n["kind"] in ("env", "units")][:4], notes[::-1]
+        for kinds in (("decision", "gotcha", "env", "units"), NOTE_KINDS):
+            keep += [n for n in new if n["kind"] in kinds and n not in keep][:max(14 - len(keep), 0)]
+        L.append("NOTES (the newest first%s):" % (
+            "; %d more in .sci/HANDOFF.md" % (len(notes) - len(keep)) if len(notes) > len(keep) else ""))
+        L += ["  N%s [%s] %s" % (n["id"], n["kind"], trunc(n["text"], 150)) for n in new if n in keep]
     if st["goldens"]:
         L.append("GOLDENS: " + " | ".join("%s %s" % (k, ("OK" if (g.get("last") or {}).get("ok") else
                                                            ("FAIL" if g.get("last") else "unchecked")))
@@ -7805,19 +7807,20 @@ def cmd_note(args):
         if args.list:
             for n in st["notes"]:
                 if not n.get("dropped") or args.all:
-                    print("N%d [%s]%s %s" % (n["id"], n["kind"], " (dropped)" if n.get("dropped") else "", n["text"]))
+                    print("N%s [%s]%s %s" % (n["id"], n["kind"], " (dropped)" if n.get("dropped") else "", n["text"]))
             if not st["notes"]:
                 print("No notes.")
             return 0
         if args.drop:
-            nid = int(str(args.drop).upper().lstrip("N"))
-            n = next((x for x in st["notes"] if x["id"] == nid), None)
+            nid = str(args.drop).upper()
+            nid = nid[1:] if nid.startswith("N") else nid
+            n = next((x for x in st["notes"] if str(x["id"]).upper() == nid), None)
             if n is None:
-                refuse("No note N%d." % nid, ".sci/sci note --list")
+                refuse("No note N%s." % nid, ".sci/sci note --list")
             n["dropped"] = now_iso()
             store.log("NOTE_DROP", msg=n["text"], id=nid)
             store.save()
-            print("Dropped N%d." % nid)
+            print("Dropped N%s." % nid)
             return 0
         text = " ".join(args.text or []).strip()
         if not text:

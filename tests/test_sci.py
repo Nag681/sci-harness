@@ -820,6 +820,51 @@ class TestRequests(unittest.TestCase):
         self.assertIn("--kind decision", out)
 
 
+class TestNotes(unittest.TestCase):
+    def listed(self, sb):
+        out = sb.ok("resume")
+        return re.findall(r"^  (N\S+) \[", out, re.M), out
+
+    def test_resume_shows_the_newest_notes(self):
+        """It showed the 14 oldest decisions: the one that replaced an older decision was missing."""
+        sb = Sandbox(self)
+        sb.init()
+        st = sb.state()
+        kinds = ["env", "units"] + ["decision", "gotcha", "code"] * 8 + ["perf"]
+        st["notes"] = [{"id": i, "t": sci.now_iso(), "kind": k, "task": None, "text": "fact %d" % i}
+                       for i, k in enumerate(kinds, 1)]
+        st["next_note"] = len(kinds) + 1
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        shown, out = self.listed(sb)
+        # All facts about the project itself (env, units), then the newest decisions and traps.
+        want = [i for i, k in enumerate(kinds, 1) if k in ("decision", "gotcha")][-12:] + [2, 1]
+        self.assertEqual(shown, ["N%d" % i for i in sorted(want, reverse=True)])
+        self.assertIn("NOTES (the newest first; 13 more in .sci/HANDOFF.md):", out)
+        sb.ok("note", "scale in metres after all", "--kind", "decision")
+        self.assertEqual(self.listed(sb)[0][0], "N%d" % (len(kinds) + 1))
+        for i in range(5, len(kinds) + 2):
+            sb.ok("note", "--drop", "N%d" % i)
+        shown, out = self.listed(sb)
+        self.assertEqual(shown, ["N4", "N3", "N2", "N1"])
+        self.assertIn("NOTES (the newest first):", out)
+
+    def test_a_note_that_a_script_wrote_does_not_stop_resume(self):
+        sb = Sandbox(self)
+        sb.init()
+        st = sb.state()
+        st["notes"].append({"id": "N-key", "kind": "gotcha", "text": "the key expires at noon"})
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        self.assertIn("[gotcha] the key expires at noon", sb.ok("resume"))
+        self.assertIn("the key expires at noon", sb.ok("note", "--list"))
+        sb.ok("note", "second")
+        self.assertIn("the key expires at noon", sb.read(".sci/HANDOFF.md"))
+        rc, out = sb.sci("note", "--drop", "key")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("note --list", out)
+
+
 class TestLoop(unittest.TestCase):
     def test_full_loop_commits_only_task_files(self):
         sb = Sandbox(self)
