@@ -4345,6 +4345,212 @@ class TestVerifyCost(unittest.TestCase):
         self.assertIn("the final verify passed", out)
 
 
+class TestUnverified(unittest.TestCase):
+    """A full verify can take longer than the time that is left. A task may then be committed without it, and sci says so
+    until one passes. When there was no such way, an agent wrote "done" into sci's records by hand."""
+    WHY = "the suite takes half an hour and the key expires in ten minutes"
+
+    def slow(self, sb, secs=1800.0):
+        """As if the suite had taken `secs` seconds last time."""
+        st = sb.state()
+        for k in st["durations"]:
+            if "discover" in k:
+                st["durations"][k] = secs
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+
+    def ready(self, good=True):
+        """T1 of two tasks is written and locked; only its own check and the full verify are missing."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("baseline")
+        sb.add_rk2_task()
+        sb.ok("task", "add", "halve", "--verify", "%s tests.test_half -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write_rk2(good)
+        self.slow(sb)
+        return sb
+
+    def test_it_is_committed_and_named_until_a_verify_passes(self):
+        sb = self.ready()
+        out = sb.ok("done", "-m", "feat: rk2", "--unverified", self.WHY)
+        self.assertIn("PASS task T1", out)  # its own check always runs
+        self.assertIn("VERIFY NOT COMPLETE: what ran has passed. Not run: regression suite (takes about 30m00s)", out)
+        self.assertRegex(out, r"DONE T1: .* \| NOT VERIFIED")
+        self.assertIn("Started the next task", out)
+        body = sb.git("log", "-1", "--format=%B")
+        self.assertIn("Not verified yet: %s\nIts own check passed: %s tests.test_rk2 -q\nNot run: regression suite" % (
+            self.WHY, UT), body)
+        self.assertNotIn("Regression:", body)
+        self.assertNotIn("\nVerified:", body)
+        self.assertIn("1/2 tasks done, 1 of them not verified (T1)", sb.state()["anchor"])
+        for where in (sb.ok("resume"), sb.ok("report"), sb.ok("task", "list"), sb.read(".sci/HANDOFF.md")):
+            self.assertIn("NOT VERIFIED", where)
+        self.assertIn(self.WHY, sb.ok("report"))
+        # The next full verify runs T1's check and the suite too, so it makes up for it.
+        sb.write("tests/test_half.py", "import unittest\nfrom pkg.core import half\n\n\nclass T(unittest.TestCase):\n"
+                                       "    def test_half(self):\n        self.assertEqual(half(4), 2)\n")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef half(x):\n    return x / 2\n")
+        out = sb.ok("done", "-m", "feat: half")
+        self.assertIn("the final verify passed", out)
+        for where in (out[out.index("DONE T2"):], sb.ok("resume"), sb.ok("report"), sb.ok("task", "list"),
+                      sb.read(".sci/HANDOFF.md")):
+            self.assertNotIn("NOT VERIFIED", where)
+
+    def test_it_is_no_shortcut(self):
+        sb = self.ready()
+        head = sb.git("rev-parse", "HEAD")
+
+        def refused(says, *args):
+            rc, out = sb.sci("done", "-m", "feat: rk2", "--unverified", *args)
+            self.assertEqual(rc, 2, out)
+            self.assertIn(says, out)
+        refused("needs the reason", "x")
+        sb.write_rk2(good=False)
+        rc, out = sb.sci("done", "--unverified", self.WHY)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL task T1", out)
+        self.assertIn("NOT COMMITTED", out)
+        sb.write_rk2()
+        good = sb.read("pkg/core.py")
+        sb.write("pkg/core.py", good.replace("return x * k", "return x * k + 1"))
+        rc, out = sb.sci("done", "-m", "feat: rk2")
+        self.assertEqual(rc, 1, out)
+        self.slow(sb)
+        refused("the regression suite failed the last time it ran", self.WHY)  # broken is not the same as unverified
+        self.assertEqual(sb.git("rev-parse", "HEAD"), head)
+        sb.write("pkg/core.py", good)
+        self.slow(sb, 20.0)
+        sb.ok("check")
+        out = sb.ok("done", "-m", "feat: rk2", "--unverified", self.WHY)  # there is time for a suite of 20 seconds
+        self.assertIn("PASS regression suite", out)
+        self.assertNotIn("NOT VERIFIED", out)
+        self.assertIn("\nVerified:", sb.git("log", "-1", "--format=%B"))
+
+    def test_a_verify_that_passed_already_counts(self):
+        sb = self.ready()
+        sb.ok("verify")
+        self.slow(sb)
+        out = sb.ok("done", "-m", "feat: rk2", "--unverified", self.WHY)
+        self.assertNotIn("NOT VERIFIED", out)
+        self.assertIn("\nVerified:", sb.git("log", "-1", "--format=%B"))
+
+    def test_its_own_check_may_be_too_slow_as_well(self):
+        sb = self.ready()
+        slow = "%s -c \"import time; time.sleep(9 if 'half' in open('pkg/core.py').read() else 0)\"" % PYQ
+        sb.ok("task", "amend", "T1", "--verify", slow, "--reason", "a slow check")
+        sb.ok("config", "set", "background", "false")
+
+        def done():
+            back, buf = os.getcwd(), io.StringIO()
+            os.chdir(str(sb.tmp))
+            try:
+                with mock.patch.object(sci, "RUSH_SECS", 2), contextlib.redirect_stdout(buf):
+                    return sci.main(["done", "-m", "feat: rk2", "--unverified", self.WHY]), buf.getvalue()
+            finally:
+                os.chdir(back)
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef half(x):\n    return x / 2\n")
+        self.slow(sb)
+        st = sb.state()
+        st["tasks"][0]["last_check"] = {"ok": False, "tree": "x", "t": sci.now_iso()}
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        rc, out = done()  # all that is known of its check is that it failed
+        self.assertEqual(rc, 2, out)
+        self.assertIn("nothing shows that T1 works", out)
+        st = sb.state()
+        st["tasks"][0]["last_check"] = None
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        rc, out = done()
+        self.assertEqual(rc, 0, out)
+        body = sb.git("log", "-1", "--format=%B")
+        self.assertIn("Not run: task T1, regression suite", body)
+        self.assertNotIn("Its own check passed", body)
+        self.assertEqual(sb.state()["tasks"][0]["strikes"], 0)
+        self.assertIn("(not run: task T1, regression suite)", sb.ok("report"))
+
+    def test_a_long_verify_says_how_long_and_what_to_do_without_that_time(self):
+        sb = self.ready()
+        out = sb.ok("done", "-m", "feat: rk2")
+        self.assertIn("This takes about 30m", out)
+        self.assertIn('--unverified "<why>"', out)
+        sb = self.ready()
+        self.slow(sb, 100.0)
+        out = sb.ok("done", "-m", "feat: rk2")
+        self.assertIn("This takes about 1m", out)
+        self.assertNotIn("--unverified", out)  # a way around the verify is only shown to those who may need it
+
+    def test_the_end_of_the_plan_asks_for_the_verify_and_then_for_the_fix(self):
+        sb = self.ready()
+        sb.ok("task", "amend", "T2", "--verify", "%s tests.test_rk2 -q" % UT, "--reason", "nothing else to do")
+        sb.write("tests/test_other.py", "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                        "        self.assertEqual(1, 2)\n")
+        sb.ok("done", "-m", "feat: rk2", "--unverified", self.WHY)
+        self.slow(sb)
+        out = sb.ok("done", "-m", "chore: nothing", "--unverified", self.WHY)
+        self.assertIn("no full verify has covered T1, T2 yet. Run `.sci/sci verify`", out)
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("T1, T2 got committed without a full verify, so this failure may come from there", out)
+        # The same command again would not help.
+        self.assertRegex(out, r"NEXT: The final verify failed \(regression suite\).*task add .*--verify \"[^\"]*unittest")
+        self.assertIn("NOT VERIFIED", sb.ok("resume"))
+        sb.ok("task", "add", "fix", "--verify", "%s tests.test_other -q" % UT, "--scope", "tests/test_other.py")
+        self.assertIn("task start", sb.ok("resume"))
+
+    def test_a_locked_test_changed_after_the_last_task_can_be_put_back(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        good = sb.read("tests/test_rk2.py")
+        sb.write("tests/test_rk2.py", good.replace("1.9", "0.1"))
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"NEXT: Guard violation: .*restore --paths tests/test_rk2\.py")
+        out = sb.ok("restore", "--paths", "tests/test_rk2.py")  # there is no active task any more
+        self.assertIn("Restored locked content: tests/test_rk2.py", out)
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify`", out)
+        self.assertEqual(sb.read("tests/test_rk2.py"), good)
+        self.assertIn("the final verify passed", sb.ok("verify"))
+        rc, out = sb.sci("restore")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("No active task", out)
+
+    def test_records_written_by_a_script_are_not_verified(self):
+        sb = self.ready()
+        forge = sb.write(".sci/scratch/forge.py", '''
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("m", ".sci/sci.py")
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            store = m.load_store()
+            for t in store.st["tasks"]:
+                t.update(status="done", done_at=m.now_iso())
+            store.st["active"] = None
+            store.save()
+            ''')
+        subprocess.run([PY, str(forge)], cwd=sb.tmp, check=True, stdout=subprocess.DEVNULL)
+        out = sb.ok("resume")
+        self.assertIn("NOT VERIFIED: T1, T2", out)
+        self.assertIn("no full verify has covered T1, T2 yet", out)
+        self.assertRegex(sb.ok("review"), r"edited-outside-sci.* a script .*T1\.status")
+        self.assertIn("sci has no verify of it on record", sb.ok("report"))
+        # The agent then took the item off the list, in both copies of the plan.
+        sb.ok("note", "the next command has saved the plan")
+        st = sb.state()
+        st["review"] = []
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        self.assertIn("Nothing needs human review", sb.ok("review"))
+        out = sb.ok("report")
+        self.assertRegex(out, r"(?s)disappeared from the list.*edited-outside-sci.*T1\.status")
+        sb.ok("review", "--clear", "--yes")
+        self.assertNotIn("disappeared", sb.ok("report"))
+
+
 class TestLockHoles(unittest.TestCase):
     def test_locking_again_does_not_hide_a_changed_test(self):
         sb = Sandbox(self)

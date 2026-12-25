@@ -638,6 +638,9 @@ def run_lock(repo):
             del _RUN_LOCK_HELD[:]
 
 
+_COMMAND = []  # non-empty while a sci command runs: whatever else saves the state is a script that uses this file
+
+
 class Store:
     def __init__(self, repo):
         self.repo = repo
@@ -647,6 +650,7 @@ class Store:
         self.st = None
         self.cfg = None
         self.warnings = []
+        self.listed = set()  # the review items that were in the saved state
         self.max_run = 0  # highest run number this process used; survives a reload of the state
 
     def exists(self):
@@ -665,10 +669,10 @@ class Store:
             return data
         return None
 
-    def _outside_edits(self, path):
-        """What differs in `path` (state.json, config.json) from the copy sci saved last in the git directory: the
-        names of changed settings, or of changed state fields (T2.strikes). [] when they match."""
-        now, saved = read_text(path), read_text(self.repo.backup_dir / path.name)
+    def _outside_edits(self, path, now=None):
+        """What differs in `path` (state.json, config.json), or in the text `now` for it, from the copy sci saved last in
+        the git directory: the names of changed settings, or of changed state fields (T2.strikes). [] when they match."""
+        now, saved = now or read_text(path), read_text(self.repo.backup_dir / path.name)
         if now is None or saved is None or now == saved:
             return []
         try:
@@ -704,6 +708,7 @@ class Store:
         self.st, self.cfg = upgrade_state(st), cfg
         if regions_v < REGIONS_V:
             upgrade_regions(self.repo, self.st, regions_v)
+        self.listed = set(map(review_key, self.st["review"]))
         for path in (self.state_path, self.config_path):
             changed = self._outside_edits(path)
             if changed:
@@ -728,6 +733,15 @@ class Store:
         self.repo.dir.mkdir(parents=True, exist_ok=True)
         if self.state_path.exists():
             shutil.copyfile(str(self.state_path), str(self.state_path.with_name("state.json.bak")))
+        for path, data in ((self.state_path, st), (self.config_path, self.cfg)) if not _COMMAND else ():
+            changed = self._outside_edits(path, json.dumps(data))
+            if changed:
+                add_review(st, None, "edited-outside-sci", "a script changed %s through sci's own code, without a sci "
+                           "command: %s" % (path.name, few(changed)))
+        for r in st["review"]:
+            if review_key(r) not in self.listed:
+                self.log("REVIEW", task=r.get("task"), msg=r["msg"], kind=r["kind"])
+                self.listed.add(review_key(r))
         state_text = json.dumps(st, indent=1)
         cfg_text = json.dumps(self.cfg, indent=1)
         atomic_write(self.state_path, state_text)
@@ -988,6 +1002,16 @@ def still_verified(store, live_tree):
     return unseen_changes(store, lv["tree"], live_tree) is not None
 
 
+def unproven(st):
+    """The finished tasks that no full verify has covered: committed with --unverified, or marked as done by something
+    other than `done`."""
+    return [t for t in st["tasks"] if t["status"] == "done" and not t.get("verified_full")]
+
+
+def ids(tasks, n=12):
+    return ", ".join(t["id"] for t in tasks[:n]) + (" and %d more" % (len(tasks) - n) if len(tasks) > n else "")
+
+
 def is_locked(t):
     """Acceptance is frozen: files or the tests inside source files are locked, or `lock` established that there
     is nothing to lock."""
@@ -1001,6 +1025,10 @@ def lock_desc(t):
     if t.get("lock_none"):
         return "(nothing to lock: %s)" % trunc(t["lock_none"], 90)
     return "(nothing yet)"
+
+
+def review_key(r):
+    return r.get("task"), r.get("kind"), r.get("msg")
 
 
 def add_review(st, task, kind, msg):
@@ -3561,6 +3589,22 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             return ("All tasks done and the final verify passed. Is everything done that the human asked for "
                     "(`.sci/sci request`)? If not: `.sci/sci task add`. If so: `.sci/sci report`, and give the human the "
                     "report with every NEEDS YOUR REVIEW item.")
+        same = not lv.get("task") and live_tree in (None, lv.get("tree"))  # nothing changed since the last final verify
+        if same and st.get("violations"):
+            return "Guard violation: %s. %s Then `.sci/sci verify`." % (
+                trunc(fmt_viol(st["violations"][0]), 140), guard_fix_hint(st["violations"]))
+        bad = lv.get("failed") if same else None
+        if bad and bad["kind"] == "golden":
+            return ("The final verify failed: golden %s changed. Intended? `.sci/sci golden update %s --reason \"...\"`, then "
+                    "`.sci/sci verify`. Not intended? `.sci/sci task add \"Fix golden %s\" --verify \"<tests of that code>\"`; its "
+                    "`done` checks the golden again." % (bad["name"], bad["name"], bad["name"]))
+        if bad:
+            return ("The final verify failed (%s). Add a task that fixes it: `.sci/sci task add \"Fix: %s\" --verify %s`, then "
+                    "`.sci/sci task start`." % (bad["label"], bad["label"], json.dumps(bad["cmd"], ensure_ascii=False)))
+        if unproven(st):
+            return ("All tasks are done, but no full verify has covered %s yet. Run `.sci/sci verify`, then report to the human "
+                    "with `.sci/sci report`. No time for it? The report names what is not verified: say so to the human."
+                    % ids(unproven(st)))
         return "All tasks done. Run `.sci/sci verify` (final regression), then report to the human with `.sci/sci report`."
     blocked = [x for x in tasks if x["status"] == "blocked"]
     if blocked:
@@ -3590,8 +3634,10 @@ def anchor_block(st):
     if st.get("paused"):
         return "[sci] harness paused in this repo (`.sci/sci unpause` to resume)."
     c = task_counts(st)
+    late = unproven(st)
     lines = ["[sci] Objective: " + trunc(st.get("objective") or "(not set)", 180),
-             "[sci] Progress: %d/%d tasks done" % (c["done"], len(st["tasks"]))]
+             "[sci] Progress: %d/%d tasks done%s" % (c["done"], len(st["tasks"]), ", %d of them not verified (%s)" % (
+                 len(late), ids(late)) if late else "")]
     t = active_task(st)
     if t:
         lines.append("[sci] Active %s: %s | verify: %s" % (t["id"], trunc(t["title"], 90), trunc(t["verify"], 90)))
@@ -4994,6 +5040,9 @@ def cmd_resume(args):
         tag = "  <- ACTIVE" if x["status"] == "active" else (
             "  BLOCKED: " + trunc(x.get("block_reason", ""), 70) if x["status"] == "blocked" else "") + aside_text(x)
         L.append("  %s %s %s%s" % (mark.get(x["status"], "[?]"), x["id"], trunc(x["title"], 80), tag))
+    if unproven(st):
+        L.append("NOT VERIFIED: %s. They count as done, but no full verify has covered them; the next one that passes will."
+                 % ids(unproven(st)))
     if t:
         L.append("ACTIVE %s: %s" % (t["id"], t["title"]))
         if t.get("why"):
@@ -5013,7 +5062,7 @@ def cmd_resume(args):
         if t.get("verified_tree"):
             lv = ("on current files" if live_tree == t["verified_tree"] else
                   "on current code (only docs, comments or layout changed since)" if live_ok else
-                  "STALE (files changed since)")
+                  "STALE (files changed since)") + ("" if t.get("verified_full") else ", but not complete")
         L.append("  last check: %s | strikes %d/3 | verify: %s" % (check_state(t), t.get("strikes", 0), lv))
         if t.get("last_check") and not t["last_check"].get("ok") and t["last_check"].get("failing"):
             L.append("  failing: " + ", ".join(t["last_check"]["failing"][:6]))
@@ -5145,7 +5194,8 @@ def cmd_task_list(args):
         print("No tasks yet.")
     for t in st["tasks"]:
         out("%-4s %-8s %s%s" % (t["id"], t["status"], trunc(t["title"], 90),
-                                (" (deps %s)" % ",".join(t["deps"])) if t["deps"] and t["status"] == "todo" else ""))
+                                (" (deps %s)" % ",".join(t["deps"])) if t["deps"] and t["status"] == "todo" else
+                                " NOT VERIFIED" if unproven({"tasks": [t]}) else ""))
     footer(store)
     return 0
 
@@ -5314,9 +5364,16 @@ def bring_back(store, t, now_tree):
 
 
 def aside_text(t):
-    """Where the unfinished files of a parked task are, if they are not in the working tree."""
+    """What to add to a task in a list: that no full verify has covered it, or where the unfinished files of a parked task
+    are, if they are not in the working tree."""
     files = (t.get("parked") or {}).get("aside")
-    return " (its unfinished files are put aside; they come back when it starts again: %s)" % few(files) if files else ""
+    return " NOT VERIFIED" if unproven({"tasks": [t]}) else (
+        " (its unfinished files are put aside; they come back when it starts again: %s)" % few(files) if files else "")
+
+
+def unproven_text(t):
+    u = t.get("unverified")
+    return "%s (not run: %s)" % (u["why"], ", ".join(u["not_run"])) if u else "sci has no verify of it on record"
 
 
 def merge_file(repo, path, base, other):
@@ -5379,7 +5436,7 @@ def begin_task(store, t):
               "start_head": t.get("start_head") if resumed else head_sha(repo),
               "preexisting_untracked": untracked, "strikes": 0, "stop": None, "stop_cycles": 0, "resets": 0,
               "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
-              "pending": None, "uncompiled": [], "left_out": [], "parked": None, "rewrote": {}, "red_tree": None})
+              "pending": None, "uncompiled": [], "left_out": [], "not_run": [], "parked": None, "rewrote": {}, "red_tree": None})
     st["active"] = t["id"]
     st["violations"] = []
     notes = unignore_scoped(store, t)
@@ -5953,9 +6010,9 @@ def build_needed(store, cur_tree):
     return cmd
 
 
-def run_build(store, cmd):
+def run_build(store, cmd, timeout=None):
     job_step("build", 0, 0, (store.st.get("durations") or {}).get("build:" + cmd))
-    r = run_cmd(store, cmd, "build", store.st.get("active"), int(store.cfg["verify_timeout"]))
+    r = run_cmd(store, cmd, "build", store.st.get("active"), int(timeout or store.cfg["verify_timeout"]))
     return r, report_run(store.repo, store.cfg, r, "build", quiet_pass=True)
 
 
@@ -6867,7 +6924,14 @@ def quick_steps(store, t, tree, skip=None):
     return res
 
 
+RUSH_SECS = 120  # how long the verify of `done --unverified` may take
+LONG_SECS = 600  # from here on sci says what to do without the time for a full verify
+
+
 def cmd_verify(args):
+    """With `args.limit` (seconds, for `done --unverified`) what does not finish in that time is no failure: the task's
+    `not_run` names it, and `verified_full` stays False."""
+    limit = getattr(args, "limit", None)
     store = load_store()
     repo = store.repo
     with state_lock(repo):
@@ -6892,15 +6956,24 @@ def cmd_verify(args):
 
     say(noted)
     ok, results, built, ref = not viol, [], None, cur_tree
-    edited, outs, rewrote = [], [], []
+    edited, outs, rewrote, not_run = [], [], [], []
+    secs = sum(s["est"] or 0 for s in steps if not s["cached"])
+    if ok and secs >= 60 and not limit:
+        say(["This takes about %s, if it takes as long as last time.%s" % (fmt_secs(secs), (
+            " Only if there is no time for that (a session or a key ends before): `.sci/sci cancel`, then `.sci/sci done -m "
+            "\"...\" --unverified \"<why>\"`. sci then commits %s and lists it as NOT VERIFIED until a full verify passes." % tid)
+            if t and secs >= LONG_SECS else "")])
     if viol:
         say(["FAIL guard: " + fmt_viol(v) for v in viol] + ["GUARD FIX: " + guard_fix_hint(viol)])
     if ok and build:
-        built, blines = run_build(store, build)
+        built, blines = run_build(store, build, limit)
         ok = built.ok
-        say(blines)
+        if limit and built.timed_out:
+            ok, not_run = True, [("build", "did not finish")] + [(s["label"], "needs the build") for s in steps]
+        else:
+            say(blines)
         ref = snapshot(repo, cfg)[0]
-    if ok and covered:
+    if ok and covered and not limit:
         say(["note: the regression suite runs the tests of %s, so their checks do not run separately."
              % ", ".join(c[0] for c in covered)])
     for s in steps if ok else []:
@@ -6912,12 +6985,19 @@ def cmd_verify(args):
              "than verify_budget (%s). It runs after at most %d tasks and in the final verify."
              % (", ".join(s["label"] for s in late), fmt_secs(sum(s["est"] or 0 for s in late)),
                 fmt_secs(float(cfg.get("verify_budget") or 0)), DEFER_MAX)])
-    for i, s in enumerate(steps if ok else [], 1):
+    for i, s in enumerate(steps if ok and not not_run else [], 1):
         if s["cached"]:
             say(["PASS %s: reused (passed on identical code %s)" % (s["label"], ago(s["cached"].get("t")))])
             continue
+        left = int(limit - (time.time() - t0)) if limit else None
+        if limit and (left < 1 or s["kind"] != "task" and (s["est"] or 0) > left):
+            not_run.append((s["label"], "takes about " + fmt_secs(s["est"]) if s["est"] else "no time left"))
+            continue
         job_step(s["label"], i, len(steps), s["est"], sum(x["est"] or 0 for x in steps[i:] if not x["cached"]))
-        res = run_step(store, s, tid, int(cfg["verify_timeout"]))
+        res = run_step(store, s, tid, left or int(cfg["verify_timeout"]))
+        if limit and not res[0] and (res[3].timed_out if res[3] else res[4].get("timed_out")):
+            not_run.append((s["label"], "did not finish in " + fmt_secs(left)))
+            continue
         say(res[1])
         results.append((s,) + res)
         if not res[0]:
@@ -6943,7 +7023,7 @@ def cmd_verify(args):
                 for x in results:
                     x[0]["fp"] = step_fp(store, cur_tree, x[0]["cmd"])
         lines += rewritten_text(t, rewrote)
-        if built is not None:
+        if built is not None and not (limit and built.timed_out):
             note_result(st, "build:" + build, None, built.ok, built.secs)
             if built.ok:
                 st["last_build_tree"], st["last_build_cmd"] = cur_tree, build
@@ -6960,13 +7040,15 @@ def cmd_verify(args):
         st["violations"] = viol
         if t:
             if ok:
-                t.update({"verified_tree": cur_tree, "verified_fp": fp, "verified_full": not args.quick,
-                          "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg),
-                          "left_out": [x for s in late for x in [s["tid"]] + [c[0] for c in s["covers"]]]})
-                if not args.quick:
+                skipped = [x[0] for x in not_run]
+                t.update({"verified_tree": cur_tree, "verified_fp": fp, "verified_full": not args.quick and not not_run,
+                          "verified_at": now_iso(), "verified_sig": gate_sig(st, cfg), "not_run": skipped,
+                          "left_out": [x for s in late + [s for s in steps if s["kind"] == "done" and s["label"] in skipped]
+                                       for x in [s["tid"]] + [c[0] for c in s["covers"]]]})
+                if t["verified_full"]:
                     t["pending"] = None
                 lc = t.get("last_check")
-                if not lc or lc.get("tree") != cur_tree or not lc.get("ok"):
+                if (not lc or lc.get("tree") != cur_tree or not lc.get("ok")) and "task " + tid not in skipped:
                     record_attempt(store, t, True, cur_tree, None)
             else:
                 t["verified_tree"] = None
@@ -6976,9 +7058,22 @@ def cmd_verify(args):
                 if results and not results[-1][1] and not viol and not edited:
                     lines += set_pending(store, t, results[-1][0], cur_tree)
                     t["last_check"]["by_verify"] = True
-        st["last_verify"] = {"t": now_iso(), "ok": ok, "task": tid, "quick": bool(args.quick), "tree": cur_tree,
+        st["last_verify"] = {"t": now_iso(), "ok": ok, "task": tid, "quick": bool(args.quick or not_run), "tree": cur_tree,
                              "fp": fp}
-        store.log("VERIFY", task=tid, msg="PASS" if ok else "FAIL", quick=bool(args.quick),
+        if ok and not args.quick and not not_run:  # it ran every task's check, so it makes up for those that had none
+            for d in unproven(st):
+                if d["id"] not in (t["left_out"] if t else []):
+                    d["verified_full"] = True
+                    d.pop("unverified", None)
+        elif not ok and not edited and (results and not results[-1][1] or built is not None and not built.ok):
+            bad = results[-1][0] if results else {"label": "build", "kind": "build", "cmd": build}
+            only = narrow_suite(bad["cmd"], bad.get("new") or [], tree_entries(repo, cur_tree)) if bad["kind"] == "suite" else None
+            st["last_verify"]["failed"] = {"label": bad["label"], "kind": bad["kind"], "name": bad.get("name"),
+                                           "cmd": only if only and len(only) <= 140 else bad["cmd"]}
+            if unproven(st) and bad["kind"] != "task":
+                lines.append("note: %s got committed without a full verify, so this failure may come from there: `git log` shows "
+                             "the commits." % ids(unproven(st)))
+        store.log("VERIFY", task=tid, msg="FAIL" if not ok else "NOT COMPLETE" if not_run else "PASS", quick=bool(args.quick),
                   reused=len([s for s in steps if s["cached"]]), later=[s["tid"] for s in late],
                   covered=[c[0] for s in steps for c in s["covers"]], secs=round(time.time() - t0, 1))
         warn = scope_warnings(store, t, cur_tree) if t else []
@@ -6989,8 +7084,11 @@ def cmd_verify(args):
     if big:
         print("note: large untracked files are not tracked by sci snapshots: " +
               ", ".join("%s (%.1f MB)" % (p, s / 1e6) for p, s in big[:4]))
-    print("VERIFY %s%s" % ("PASS" if ok else "FAIL", " (quick: earlier tasks, goldens and regression suite skipped)"
-                           if args.quick else ""))
+    if ok and not_run:
+        print("VERIFY NOT COMPLETE: what ran has passed. Not run: %s." % ", ".join("%s (%s)" % x for x in not_run))
+    else:
+        print("VERIFY %s%s" % ("PASS" if ok else "FAIL", " (quick: earlier tasks, goldens and regression suite skipped)"
+                               if args.quick else ""))
     if t and t.get("stop"):
         print(STOP_BANNER)
     if not getattr(args, "inside_done", False):
@@ -7044,20 +7142,29 @@ def secrets_in(text):
 
 def ready_to_commit(args):
     """Run what `done` still needs, the lock and the verify, instead of naming the commands: an agent that lost its
-    context does not know which of them it had done. None when the task can be committed, else the exit code."""
+    context does not know which of them it had done. None when the task can be committed, else the exit code.
+    With --unverified the verify gets RUSH_SECS; a short one is over by then, and the task is verified like any other."""
+    if args.unverified is not None and len(args.unverified.strip()) < 10:
+        refuse("--unverified needs the reason; the human reads it.",
+               ".sci/sci done -m \"...\" --unverified \"<why there is no time for the full verify>\"")
     store = load_store()
     with locked(store) as (st, cfg):
         t = require_active(st)
         lines = []
+        tree = snapshot(store.repo, cfg)[0]
+        ready = t.get("verified_full") and verified_changes_since(store, t, tree) is not None
+        p = t.get("pending")
+        if args.unverified and not ready and p and p.get("passed_tree") != tree:
+            refuse("%s is not just unverified: the %s failed the last time it ran, and nothing shows that this is fixed."
+                   % (t["id"], p["label"]), "Fix it, then `.sci/sci check`, which reruns what failed. No time for that? Leave "
+                   "%s active and write down what is missing: `.sci/sci now \"<what still fails>\"`." % t["id"])
         if not is_locked(t) and not args.no_lock:
             lines = lock_tests(store, t)
             store.save()
-        tree = snapshot(store.repo, cfg)[0]
-        ready = t.get("verified_full") and verified_changes_since(store, t, tree) is not None
     out(lines)
     if ready:
         return None
-    rc = cmd_verify(argparse.Namespace(quick=False, fresh=False, inside_done=True))
+    rc = cmd_verify(argparse.Namespace(quick=False, fresh=False, inside_done=True, limit=args.unverified and RUSH_SECS))
     if rc:
         print("NOT COMMITTED: %s is not done until its verify passes." % t["id"])
         footer(load_store())
@@ -7077,8 +7184,14 @@ def cmd_done(args):
         if doc_only is None:
             refuse("%s is not verified on the current files." % t["id"],
                    "Run `.sci/sci verify` (it must PASS on exactly these files), then `.sci/sci done -m \"...\"`.")
-        if not t.get("verified_full"):
-            refuse("Only a quick verify passed.", "Run the full `.sci/sci verify` first.")
+        not_run = [] if t.get("verified_full") else (t.get("not_run") or []) if args.unverified else None
+        if not_run is None:
+            refuse("Only a part of the verify ran.", "Run the full `.sci/sci verify` first.")
+        own_ran = "task " + t["id"] not in not_run
+        if not own_ran and not (t.get("last_check") or {"ok": True})["ok"]:
+            refuse("%s's own check failed the last time it ran to its end, and it did not finish now: nothing shows that %s "
+                   "works." % (t["id"], t["id"]), "Run `.sci/sci check` to its end. No time for that? Leave %s active and write "
+                   "down what is missing: `.sci/sci now \"<what is left to do>\"`." % t["id"])
         if not is_locked(t) and not args.no_lock:
             refuse("Nothing is locked for %s, so its acceptance could change silently." % t["id"],
                    "Run `.sci/sci lock` (it also handles tasks with nothing to lock), then `.sci/sci verify` again.")
@@ -7167,6 +7280,9 @@ def cmd_done(args):
                 body.append("Regression: %d earlier task checks%s, %d goldens%s" % (
                     n_reg, " (%s later)" % ", ".join(t["left_out"]) if t.get("left_out") else "", len(st["goldens"]),
                     ", regression suite" if cfg.get("regress_cmd") else ""))
+                if not_run:
+                    body[2:] = ["Not verified yet: " + args.unverified.strip()] + (
+                        ["Its own check passed: " + t["verify"]] if own_ran else []) + ["Not run: " + ", ".join(not_run)]
                 revs = [r for r in st["review"] if r.get("task") == t["id"]]
                 if revs:
                     body.append("Needs review: " + "; ".join("%s: %s" % (r["kind"], trunc(r["msg"], 120)) for r in revs))
@@ -7248,6 +7364,8 @@ def cmd_done(args):
                 protected_now.append(p + " (tests)")
         t.update({"status": "done", "done_at": now_iso(), "commit": commit, "done_tree": cur_tree, "deferred": 0,
                   "files": [p for p in paths if not is_doc(p, cfg)][:2000], "old_tests": old_tests})
+        if not_run:
+            t["unverified"] = {"why": args.unverified.strip(), "not_run": not_run, "t": now_iso()}
         for x in t.get("left_out") or []:
             d = find_task(st, x)
             if d:
@@ -7273,12 +7391,13 @@ def cmd_done(args):
         drop_refs(repo, t["id"])
         if st.get("now") and st["now"].get("task") == t["id"]:
             st["now"] = None
-        store.log("DONE", task=t["id"], msg=args.message or t["title"], commit=commit, files=paths)
+        store.log("DONE", task=t["id"], msg=args.message or t["title"], commit=commit, files=paths, not_run=not_run)
         nxt = next_eligible(st) if not left else None
         if nxt:  # work done between two tasks belongs to none: nothing checks it and no commit has it
             begun = ["Started the next task:"] + begin_task(store, nxt)
         store.save()
-    print("DONE %s: %s%s" % (t["id"], t["title"], (" | commit %s" % commit[:10]) if commit else ""))
+    print("DONE %s: %s%s%s" % (t["id"], t["title"], (" | commit %s" % commit[:10]) if commit else "",
+                              " | NOT VERIFIED until a full verify passes" if not_run else ""))
     print("  files: " + (", ".join(paths[:12]) + (" ..." if len(paths) > 12 else "") if paths else "(no changes)"))
     if protected_now:
         print("  protected tests (later tasks must not change them): " + ", ".join(protected_now[:8]) +
@@ -7321,11 +7440,48 @@ def tried_lines(st, t):
     return ["What is known from the attempts so far (do not repeat them):"] + L if L else []
 
 
+def restore_guarded(store, paths):
+    """`restore --paths` with no active task, for a final verify that finds a test changed which a finished task locked: the
+    locked content goes back. Returns the lines to print."""
+    repo, st, now = store.repo, store.st, snapshot(store.repo, store.cfg)[0]
+    paths, back, lines = [norm_rel(repo.root, p) for p in paths or []], [], []
+    for p in paths:
+        whole, part = st["protected"].get(p), st["protected_regions"].get(p)
+        copy = protected_copy_path(repo, (whole or part)["sha"]) if whole or part else None
+        if not copy or not copy.exists():
+            continue
+        if whole:
+            (repo.root / p).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(str(copy), str(repo.root / p))
+        else:
+            new = splice_regions(p, read_text(repo.root / p) or "", read_text(copy) or "")
+            if new is None:
+                continue
+            with open(str(repo.root / p), "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+        back.append(p)
+    if not back:
+        refuse("No active task, and no locked test of a finished task to put back%s." % (": " + few(paths) if paths else ""),
+               "Undo it with git, or start a task: `.sci/sci task start`.")
+    patch = save_attempt_patch(repo, {"id": "final"}, snapshot(repo, store.cfg)[0], now, "attempt%d" % int(time.time()))
+    st["violations"] = []
+    store.log("RESTORE", msg="locked tests", locked=back)
+    lines.append("Restored locked content: " + few(back))
+    if patch:
+        lines.append("Your previous version is saved: %s (re-apply: git apply %s)" % (repo.rel(patch), repo.rel(patch)))
+    return lines
+
+
 def cmd_restore(args):
     store = load_store()
     repo = store.repo
     with locked(store) as (st, cfg):
-        t = require_active(st)
+        t = active_task(st)
+        if t is None:
+            out(restore_guarded(store, args.paths))
+            store.save()
+            footer(store)
+            return 0
         to = args.to or ("green" if t.get("last_green_tree") else "start")
         target = t.get("last_green_tree") if to == "green" else t.get("start_tree")
         if to == "green" and not target:
@@ -8124,18 +8280,40 @@ def cmd_review(args):
     return 0
 
 
+def vanished(store):
+    """The review items that were added since the list was last cleared and are no longer on it."""
+    added = {}
+    for ln in (read_text(store.events_path) or "").splitlines():
+        if '"REVIEW' in ln:
+            with contextlib.suppress(ValueError):
+                e = json.loads(ln)
+                if e.get("ev") == "REVIEW_CLEAR":
+                    added = {}
+                elif e.get("ev") == "REVIEW":
+                    r = {"task": e.get("task"), "kind": (e.get("data") or {}).get("kind"), "msg": e.get("msg")}
+                    added[review_key(r)] = r
+    for r in store.st["review"]:
+        added.pop(review_key(r), None)
+    return list(added.values())
+
+
 def cmd_report(args):
     store = load_store()
     st, repo = store.st, store.repo
     c = task_counts(st)
     asked = load_requests(repo)
     L = ["# .sci/sci report", "", "Objective: " + (st.get("objective") or "(not set)"),
-         "Tasks: %d/%d done, %d blocked, %d todo" % (c["done"], len(st["tasks"]), c["blocked"], c["todo"]), ""]
+         "Tasks: %d/%d done%s, %d blocked, %d todo" % (
+             c["done"], len(st["tasks"]), " (%d of them NOT VERIFIED)" % len(unproven(st)) if unproven(st) else "",
+             c["blocked"], c["todo"]), ""]
     for t in st["tasks"]:
         L.append("- %s [%s] %s%s" % (t["id"], t["status"], t["title"],
                                      (" (commit %s)" % t["commit"][:10]) if t.get("commit") else
                                      (" -- blocked: " + t.get("block_reason", "")) if t["status"] == "blocked" else "")
                  + aside_text(t))
+    if unproven(st):
+        L += ["", "NOT VERIFIED: done according to the agent, but no full test run (`.sci/sci verify`) has covered it:"] + [
+            "- %s: %s" % (t["id"], unproven_text(t)) for t in unproven(st)]
     if asked:
         L += ["", "What you asked for (the agent: say for each what was done, and what was not):"] + [
             '- %s: "%s"' % (q["id"], digest(q["text"], 400)) for q in asked]
@@ -8157,6 +8335,10 @@ def cmd_report(args):
                                                               for g in gaps]
     if st["review"]:
         L += ["", "NEEDS YOUR REVIEW:"] + ["- [%s] %s: %s" % (r["kind"], r.get("task") or "-", r["msg"]) for r in st["review"]]
+    gone = vanished(store)
+    if gone:
+        L += ["", "Was on the review list and disappeared from the list without `review --clear` (sci never removes one):"] + [
+            "- [%s] %s: %s" % (e["kind"], e["task"] or "-", e["msg"]) for e in gone[-30:]]
     seen = st.get("review_seen") or []
     if seen:
         L += ["", "Marked as reviewed earlier (last %s; not you? then read them):" % ago(seen[-1].get("cleared"))] + [
@@ -8266,7 +8448,8 @@ WORK
                                   with STILL RUNNING; their result is saved when they finish) | cancel
   done -m "summary"               lock and verify if that is still missing, commit, start the next task
                                   [--add FILE]... [--allow-outside "why"] [--allow-secret "why"] [--no-lock "why"]
-                                  [--no-commit]
+                                  [--no-commit]   [--unverified "why"]: no time for a long verify: at most 2 minutes
+                                  of it, then commit; the task is listed as NOT VERIFIED until a full verify passes
   restore [--to green|start] [--paths P]... [--all]    undo this task's changes safely (saved as a patch first);
                                   --to start after STOP is a fresh start: strikes reset; --all: also files
                                   outside the task's scope
@@ -8390,6 +8573,7 @@ def build_parser():
     s.add_argument("-m", "--message", default="")
     s.add_argument("--add", action="append")
     s.add_argument("--allow-outside")
+    s.add_argument("--unverified")
     s.add_argument("--allow-secret")
     s.add_argument("--no-lock")
     s.add_argument("--no-commit", action="store_true")
@@ -8559,6 +8743,7 @@ def dispatch(argv):
             not args.key or not args.value):
         print("REFUSED: usage: .sci/sci config %s KEY VALUE" % args.action)
         return 2
+    _COMMAND.append(True)
     try:
         if getattr(args, "task_id", None):
             right_task(args)
@@ -8576,6 +8761,8 @@ def dispatch(argv):
     except KeyboardInterrupt:
         print("Interrupted.")
         return 130
+    finally:
+        _COMMAND.pop()
 
 
 def main(argv=None):
