@@ -952,9 +952,8 @@ def same_syntax(a, b, lines=False, path=".py"):
 
 def unseen_changes(store, old, new):
     """The files that differ between snapshots `old` and `new` when no check can see the difference: documentation
-    that no check reads, and comments or layout in Python files when no check reads source as text (a linter,
-    grep). Locked and protected tests and file-mode changes always count; with goldens, so do moved lines.
-    Otherwise None."""
+    that no check reads, and comments or layout in Python and Rust files when no check reads source as text (a
+    linter, grep). File-mode changes always count; with goldens, so do moved lines. Otherwise None."""
     repo, st = store.repo, store.st
     changes = tree_changes(repo, old, new)
     files = tree_entries(repo, new)
@@ -962,9 +961,8 @@ def unseen_changes(store, old, new):
     code = [(s_, p) for s_, p in changes if p not in inert]
     if code:
         cmds = step_commands(st, store.cfg)
-        guarded = set(st.get("protected") or {}) | set((active_task(st) or {}).get("locked") or {})
         before = tree_entries(repo, old)
-        if any(s_ != "M" or not p.endswith((".py", ".rs")) or p in guarded or before.get(p, (0,))[0] != files[p][0]
+        if any(s_ != "M" or not p.endswith((".py", ".rs")) or before.get(p, (0,))[0] != files[p][0]
                for s_, p in code) or any(
                 SOURCE_TEXT_RE.search(c) or any(w.rsplit("/", 1)[-1].lower() in DOC_TOOLS for w in verify_tokens(c))
                 for c in cmds):
@@ -7195,6 +7193,37 @@ def ready_to_commit(args):
     return rc or None
 
 
+def git_commit(repo, args, paths):
+    return git(repo.root, ["--literal-pathspecs", "commit", "-q"] + args + ["--"] + paths, check=False, timeout=900)
+
+
+def after_hooks(store, t, tree, paths):
+    """What the project's commit hooks made of `paths`, which `done` has just committed from snapshot `tree`. Returns (the
+    files that now differ from the commit, whether the verify still holds, notes to print)."""
+    repo = store.repo
+
+    def differ(*a):
+        return [x for x in git(repo.root, ["--literal-pathspecs", "diff", "--name-only", "-z"] + list(a) + ["--"] + paths,
+                               check=False).stdout.split("\0") if x]
+    left, made = differ("HEAD"), differ(tree, "HEAD")
+    if not left and not made:
+        return [], True, []
+    names = few(sorted(set(left + made)))
+    same = verified_changes_since(store, t, snapshot(repo, store.cfg)[0]) is not None
+    if left and same:  # a formatter that does not add its changes: they belong to the commit that sci has just made
+        git_commit(repo, ["--amend", "--no-edit"], left)
+        left = differ("HEAD")
+    # A hook gets a copy of the index. Without this the real one keeps the text from before the hook, and the next plain
+    # `git commit` brings that back.
+    for chunk in chunked(differ("--cached", "HEAD"), 200):
+        git(repo.root, ["--literal-pathspecs", "reset", "-q", "HEAD", "--"] + chunk, check=False)
+    if left:
+        return left, False, ["Hooks changed files after commit: %s. Run .sci/sci verify." % ", ".join(left)]
+    return [], same, ["A commit hook changed %s." % (
+        "the layout of %s; the verification still holds" % names if same else
+        "the code of %s after the verify; the next verify tests it as it is now" % names)]
+
+
 def cmd_done(args):
     rc = ready_to_commit(args)
     if rc:
@@ -7281,7 +7310,7 @@ def cmd_done(args):
             add_review(st, t["id"], "outside-scope", "%s: %s" % (", ".join(outside), args.allow_outside))
         if args.no_lock and not is_locked(t):
             add_review(st, t["id"], "no-lock", args.no_lock)
-        commit, left = None, []
+        commit, left, same = None, [], True
         # A file that is gone from the snapshot but still there was only ignored during the task.
         paths = sorted(set(p for s, p in changes if s != "D" or not os.path.lexists(str(repo.root / p))))
         if paths and cfg.get("commit", True) and not args.no_commit:
@@ -7310,8 +7339,12 @@ def cmd_done(args):
                 revs = [r for r in st["review"] if r.get("task") == t["id"]]
                 if revs:
                     body.append("Needs review: " + "; ".join("%s: %s" % (r["kind"], trunc(r["msg"], 120)) for r in revs))
-                p = git(repo.root, ["--literal-pathspecs", "commit", "-q", "-m", msg + "\n" + "\n".join(body), "--"] + to_commit,
-                        check=False, timeout=900)
+                p = git_commit(repo, ["-m", msg + "\n" + "\n".join(body)], to_commit)
+                if p.returncode != 0:
+                    # The pre-commit framework formats the files and stops the commit, so that a human can look at them.
+                    tidy = snapshot(repo, cfg)[0]
+                    if tidy != cur_tree and verified_changes_since(store, t, tidy) is not None:
+                        p = git_commit(repo, ["-m", msg + "\n" + "\n".join(body)], to_commit)
                 if p.returncode != 0:
                     for chunk in chunked(new_untracked, 200):  # leave the user's index as it was
                         git(repo.root, ["--literal-pathspecs", "rm", "-q", "--cached", "--ignore-unmatch", "--"] + chunk,
@@ -7321,12 +7354,10 @@ def cmd_done(args):
                                "Ask the human which name and e-mail to use, then: git config user.name \"<name>\" && git "
                                "config user.email \"<e-mail>\" && .sci/sci done")
                     refuse("git commit failed (pre-commit hook?):\n" + trunc((p.stdout + p.stderr)[-1500:], 1500),
-                           "Fix what the hook reports, run `.sci/sci verify`, then `.sci/sci done` again.")
+                           "Fix what the hook reports, then `.sci/sci done` again: it runs the verify when code changed.")
+                left, same, by_hook = after_hooks(store, t, cur_tree, to_commit)
                 commit = head_sha(repo)
-                left = [x for x in git(repo.root, ["diff", "--name-only", "-z", "HEAD", "--"] + to_commit,
-                                       check=False).stdout.split("\0") if x]
-                if left:
-                    notes.append("Hooks changed files after commit: %s. Run .sci/sci verify." % ", ".join(left))
+                notes += by_hook
             else:
                 commit = head_sha(repo)
                 notes.append("Changes were already committed; recorded HEAD.")
@@ -7397,7 +7428,7 @@ def cmd_done(args):
         keep_ran(st.setdefault("ran", {}), t.pop("ran", None) or {})
         t["preexisting_untracked"] = []  # only needed while the task is active, and long in some repositories
         final = (all(x["status"] == "done" for x in st["tasks"]) and t.get("verified_full") and not t.get("left_out")
-                 and t.get("verified_sig") == gate_sig(st, cfg) and not left)
+                 and t.get("verified_sig") == gate_sig(st, cfg) and same)
         if final:
             # The last task's full verify ran every task's check, the goldens and the suite on these files: it is
             # the final verify, and running it again would only reuse every step.

@@ -1563,7 +1563,10 @@ class TestReuse(unittest.TestCase):
         sb.write("pkg/core.py", relaid.replace("    return (x", '    """Return x times k."""\n    return (x'))
         self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("pkg/core.py", relaid)
+        # The lock allows the same in a test: a comment, but no other expectation.
         sb.write("tests/test_core.py", "# a comment in a locked test\n" + TEST_CORE)
+        self.assertIn("NEXT: Verified", sb.ok("resume"))
+        sb.write("tests/test_core.py", TEST_CORE.replace("places=7", "places=2", 1))
         self.assertNotIn("NEXT: Verified", sb.ok("resume"))
         sb.write("tests/test_core.py", TEST_CORE)
         if not WINDOWS:
@@ -3227,6 +3230,62 @@ class TestEnablers(unittest.TestCase):
         sb = Sandbox(self)
         out = sb.finish_rk2()
         self.assertIn("All tasks done and the final verify passed", out)
+
+    # What formatters do in a commit hook: strip the spaces at the ends of lines in the files that get committed.
+    FORMAT = ("#!/bin/sh\nfor f in $(git diff --cached --name-only --diff-filter=ACM); do\n"
+              "  sed 's/ *$//' \"$f\" > .git/tidy && cat .git/tidy > \"$f\"\ndone\n")
+
+    def hooked(self, hook, add=" "):
+        """A repository with a commit hook, whose first of two tasks is done. Returns (sandbox, output of `done`)."""
+        sb = Sandbox(self)
+        sb.write(".git/hooks/pre-commit", hook).chmod(0o755)
+        sb.init()
+        sb.ok("task", "add", "One", "--verify", "%s tests.test_one -q" % UT, "--scope", "pkg")
+        sb.ok("task", "add", "Two", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg")
+        sb.ok("task", "start")
+        sb.write("tests/test_one.py", "import unittest\nfrom pkg import core\n\n\nclass T(unittest.TestCase):%s\n"
+                                      "    def test_one(self):\n        self.assertTrue(core.one())%s\n" % (add, add))
+        sb.sci("check")
+        sb.ok("lock")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef one():%s\n    return 1%s\n" % (add, add))
+        out = sb.ok("done", "-m", "feat: one")
+        return sb, out
+
+    def test_a_hook_that_formats_what_it_commits(self):
+        """The index kept the text from before the hook, so the next plain `git commit` took the formatting back."""
+        kinds = {"adds its changes": "git add -u\n",
+                 "stops the commit": "git diff --quiet || { echo files were modified by this hook; exit 1; }\n",
+                 "adds nothing": "exit 0\n"}
+        for name, end in kinds.items():
+            with self.subTest(name):
+                sb, out = self.hooked(self.FORMAT + end)
+                self.assertIn("A commit hook changed the layout of pkg/core.py, tests/test_one.py; the verification still "
+                              "holds.", out)
+                self.assertIn("Started the next task:", out)
+                self.assertEqual(sb.git("status", "--porcelain").strip(), "")
+                self.assertNotRegex(sb.git("show", "HEAD:pkg/core.py"), r" \n")
+                self.assertEqual(sb.git("log", "--format=%s", "-2").split("\n")[:2], ["feat: one [T1]", "baseline"])
+                self.assertTrue(sb.state()["tasks"][0]["verified_full"])
+                sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTWO = 2\n")
+                self.assertIn("All tasks done and the final verify passed", sb.ok("done", "-m", "feat: two"))
+
+    def test_a_hook_that_changes_code(self):
+        hook = "#!/bin/sh\nsed 's/return 1$/return 0/' pkg/core.py > .git/tidy && cat .git/tidy > pkg/core.py\ngit add -u\n"
+        sb, out = self.hooked(hook, "")
+        self.assertIn("A commit hook changed the code of pkg/core.py after the verify; the next verify tests it as it is now.",
+                      out)
+        self.assertEqual(sb.git("status", "--porcelain").strip(), "")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTWO = 2\n")
+        rc, out = sb.sci("done", "-m", "feat: two")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL regression T1", out)
+
+    def test_the_last_task_with_a_hook_that_changes_code_needs_a_final_verify(self):
+        sb, _ = self.hooked("#!/bin/sh\nsed 's/TWO = 2$/TWO = 3/' pkg/core.py > .git/tidy && cat .git/tidy > pkg/core.py\n"
+                            "git add -u\n", "")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTWO = 2\n")
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify` (final regression)", sb.ok("done", "-m", "feat: two"))
+        self.assertIn("All tasks done and the final verify passed", sb.ok("verify"))
 
     def test_files_a_hook_changes_after_the_commit_need_a_final_verify(self):
         sb = Sandbox(self)
