@@ -4365,6 +4365,104 @@ class TestLockHoles(unittest.TestCase):
         self.assertEqual(rc, 2, out)
         self.assertIn("would not hold", out)
 
+    def test_a_weakened_test_is_not_locked(self):
+        """`done` locks what is not locked yet. An agent that broke scale(), changed the test that caught it and ran `done`
+        got both committed, and nothing for the human to review."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "faster", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", CORE.replace("x * k", "x * k + 1"))
+        sb.write("tests/test_core.py", TEST_CORE.replace("3.0", "4.0"))
+        for args in (("done", "-m", "x"), ("lock",), ("lock", "tests/test_core.py")):
+            rc, out = sb.sci(*args)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("tests/test_core.py: number changed in an existing assertion", out)
+            self.assertIn("restore --paths tests/test_core.py", out)
+            self.assertIn("unlock tests/test_core.py --reason", out)
+        self.assertEqual(sb.state()["tasks"][0]["locked"], {})
+        # A test that has to change may: the reason is on the human's list, and the new version is locked.
+        sb.ok("unlock", "tests/test_core.py", "--reason", "scale() adds one from now on")
+        sb.ok("done", "-m", "feat: x")
+        self.assertIn("tests/test_core.py", sb.git("show", "--name-only", "--format="))
+        self.assertIn("scale() adds one from now on", sb.ok("review"))
+        self.assertIn("tests/test_core.py", sb.state()["protected"])
+
+    def test_a_weakened_test_of_another_part_is_not_locked(self):
+        for weaker in (TEST_CORE.replace("places=7", "places=0"),
+                       TEST_CORE.replace("        self.assertAlmostEqual(scale(1.5), 3.0, places=7)", "        scale(1.5)")):
+            sb = Sandbox(self)
+            sb.init()
+            sb.add_rk2_task()
+            sb.ok("task", "start")
+            sb.write_rk2_test()
+            sb.sci("check")
+            sb.write_rk2()
+            sb.write("tests/test_core.py", weaker)  # the task never named it
+            rc, out = sb.sci("done", "-m", "feat: rk2")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("EXISTING TEST WEAKENED: tests/test_core.py", out)
+            sb.ok("restore", "--paths", "tests/test_core.py")
+            sb.ok("done", "-m", "feat: rk2")
+            self.assertEqual(sb.read("tests/test_core.py"), TEST_CORE)
+
+    def test_weakened_tests_inside_rust_code_are_not_locked(self):
+        sb = Sandbox(self)
+        sb.write("src/lib.rs", RUST_LIB)
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "crate")
+        sb.init()
+        sb.ok("task", "add", "area", "--verify", "%s tests.test_core -q" % UT, "--scope", "src/lib.rs")
+        sb.ok("task", "start")
+        sb.write("src/lib.rs", RUST_LIB.replace("< 1e-12", "< 10.0"))
+        for args in (("lock",), ("lock", "src/lib.rs"), ("done", "-m", "x")):
+            rc, out = sb.sci(*args)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("EXISTING TEST WEAKENED: src/lib.rs", out)
+        sb.write("src/lib.rs", RUST_LIB.replace("    0.0\n", "    w * h\n"))  # the code may change
+        sb.ok("lock", "src/lib.rs")
+
+    def test_more_tests_in_an_old_file_are_locked_without_a_word(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "zero", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("tests/test_core.py", TEST_CORE + "\n    def test_zero(self):\n        self.assertEqual(scale(0.0), 0.0)\n")
+        sb.ok("done", "-m", "test: zero")
+        self.assertEqual(sb.state()["review"], [])
+        self.assertNotIn("Older tests", sb.ok("report"))
+
+    def test_a_new_test_made_easier_after_it_failed_is_listed(self):
+        """Between its failing check and the lock nothing watches a new test. Correcting it is normal, so this costs the
+        agent nothing, but the human sees that the bar moved."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        sb.sci("check")
+        sb.write_rk2(good=False)
+        rc, out = sb.sci("check")
+        self.assertEqual(rc, 1, out)
+        sb.write("tests/test_rk2.py", sb.read("tests/test_rk2.py").replace("1.9", "0.5"))
+        sb.ok("done", "-m", "feat: rk2")
+        self.assertRegex(sb.ok("review"), r"\[test-change\] T1 .*tests/test_rk2\.py .*after it had failed.* 1\.9.*0\.5")
+        # The usual way (FAIL, lock, code) lists nothing, and neither does a test that only grew.
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        self.assertEqual(sb.state()["review"], [])
+
+    def test_the_report_names_old_tests_that_were_edited(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("task", "add", "rename", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", CORE.replace("scale", "stretch"))
+        sb.write("tests/test_core.py", TEST_CORE.replace("scale(", "stretch(").replace("import scale", "import stretch"))
+        sb.ok("done", "-m", "refactor: rename")
+        self.assertEqual(sb.state()["review"], [])  # nothing got weaker
+        self.assertIn("- T1: tests/test_core.py (3 lines)", sb.ok("report"))
+
     def test_comments_layout_and_extra_imports_are_no_change(self):
         old = "import json, sys\nfrom a import b\n\n\ndef test_x():\n    assert b(1) == 2\n"
         same = ("import json, re, sys\nfrom a import b, c\n\n\ndef test_x():\n    # why\n    assert b(1) == 2\n",

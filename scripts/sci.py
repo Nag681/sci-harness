@@ -2145,6 +2145,22 @@ def guard_issues(path, old, new):
     return weakening_issues(path, hunks, old, new, strict=True)
 
 
+def weakened_tests(repo, cfg, base, tree, path):
+    """What got weaker in the tests of `path` (a test file, or source code with tests inside) between the snapshots `base`
+    and `tree`, which holds the files as they are now: see weakening_issues. [] when `base` had no test there."""
+    old, new = blob_text(repo, base, path), read_text(repo.root / path)
+    if old is None:
+        return []
+    if has_inline_tests(path) and not is_test(path, cfg):
+        old, new = test_region_text(path, old), test_region_text(path, new)
+        diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)) if old else ""
+        if not diff:
+            return []
+    else:
+        diff = tree_diff_text(repo, base, tree, path)
+    return weakening_issues(path, parse_hunks(diff), old, new)
+
+
 def guarded_version(st, t, path):
     """(sha of its guarded content, True if that is only the tests inside it, owning task) or None: what the guard
     compares `path` with, unless the active task unlocked it."""
@@ -2253,17 +2269,7 @@ def run_guard(repo, st, cfg, t, cur_tree):
             found.append(viol(kind, p, issue, owner))
     if t and t.get("start_tree") and cur_tree:
         for status, p in tree_changes(repo, t["start_tree"], cur_tree):
-            if p in checked:
-                continue
-            if status == "M" and has_inline_tests(p) and not is_test(p, cfg):
-                old_r = test_region_text(p, blob_text(repo, t["start_tree"], p))
-                new_r = test_region_text(p, read_text(repo.root / p))
-                if old_r and old_r != new_r:
-                    diff = "\n".join(difflib.unified_diff(old_r.splitlines(), new_r.splitlines(), lineterm="", n=0))
-                    for issue in weakening_issues(p, parse_hunks(diff), old_r, new_r):
-                        found.append(viol("EXISTING TEST WEAKENED", p, issue))
-                continue
-            if not is_test(p, cfg):
+            if p in checked or not (is_test(p, cfg) or status == "M" and has_inline_tests(p)):
                 continue
             if status == "D":
                 # Out of the snapshot is not deleted: the file may be ignored since, or have outgrown the size limit.
@@ -2275,11 +2281,8 @@ def run_guard(repo, st, cfg, t, cur_tree):
             cur = file_sha(repo.root / p)
             if cur is not None and acks.get(p) == cur:
                 continue
-            hunks = parse_hunks(tree_diff_text(repo, t["start_tree"], cur_tree, p))
-            old = blob_text(repo, t["start_tree"], p)
-            new = read_text(repo.root / p)
-            for issue in weakening_issues(p, hunks, old, new):
-                found.append(viol("EXISTING TEST WEAKENED", p, issue))
+            found += [viol("EXISTING TEST WEAKENED", p, issue)
+                      for issue in weakened_tests(repo, cfg, t["start_tree"], cur_tree, p)]
     return found
 
 
@@ -5376,7 +5379,7 @@ def begin_task(store, t):
               "start_head": t.get("start_head") if resumed else head_sha(repo),
               "preexisting_untracked": untracked, "strikes": 0, "stop": None, "stop_cycles": 0, "resets": 0,
               "last_check": None, "verified_tree": None, "verified_full": False, "last_green_tree": None,
-              "pending": None, "uncompiled": [], "left_out": [], "parked": None, "rewrote": {}})
+              "pending": None, "uncompiled": [], "left_out": [], "parked": None, "rewrote": {}, "red_tree": None})
     st["active"] = t["id"]
     st["violations"] = []
     notes = unignore_scoped(store, t)
@@ -5763,8 +5766,9 @@ def rust_lock_candidates(repo, cfg, t, changed):
 
 def lock_tests(store, t, paths=None, none_reason=None):
     """Freeze the task's acceptance tests: `paths`, or what its verify command and its changes name. Refuses when it
-    cannot tell, and for a guarded test that changed. Returns the lines to print."""
-    repo, st, cfg, lines = store.repo, store.st, store.cfg, []
+    cannot tell, for a guarded test that changed, and for an older test that this task made weaker: from the lock on, the
+    guard compares a file only with its locked version. Returns the lines to print."""
+    repo, st, cfg, lines, weaker, tree = store.repo, store.st, store.cfg, [], [], None
     if paths is None and not none_reason:
         tree, lines = keep_aside(store, t, snapshot(repo, cfg)[0])
         paths, missing = lock_candidates(repo, cfg, t, tree)
@@ -5778,6 +5782,24 @@ def lock_tests(store, t, paths=None, none_reason=None):
                    "adds no test (e.g. a refactor guarded by existing tests): .sci/sci lock --none \"<why>\"")
         if not paths:
             none_reason = "verify command names no test file"
+    tree = tree or (snapshot(repo, cfg)[0] if paths else None)
+
+    def edited(base):
+        """Those of `paths` that differ from snapshot `base` and that no unlock has explained to the human."""
+        with contextlib.suppress(Refuse):  # git no longer has that snapshot
+            return [p for s_, p in tree_changes(repo, base, tree) if s_ == "M" and p in paths and p not in t["unlocked"]]
+        return []
+    for p in edited(t["start_tree"]) if paths and t.get("start_tree") else []:
+        if not guarded_version(st, t, p):
+            weaker += [viol("EXISTING TEST WEAKENED", p, x) for x in weakened_tests(repo, cfg, t["start_tree"], tree, p)]
+    if weaker:
+        refuse("%s made an existing test weaker, and a lock would hide that. %s"
+               % (t["id"], "; ".join(fmt_viol(v) for v in weaker[:4])), guard_fix_hint(weaker) + " Then repeat this command.")
+    for p in edited(t["red_tree"]) if paths and t.get("red_tree") else []:
+        easier = weakened_tests(repo, cfg, t["red_tree"], tree, p) if not guarded_version(st, t, p) else []
+        if easier:
+            add_review(st, t["id"], "test-change", "%s was changed after it had failed, before it was locked: %s"
+                       % (p, "; ".join(easier[:3])))
     for p in paths or []:
         if not (repo.root / p).is_file():
             refuse("Not a file: %s" % p)
@@ -5981,6 +6003,8 @@ def record_attempt(store, t, ok, tree, run, guard_only=False, broke=""):
             store.log("STOP", task=t["id"], msg="%d failed attempts" % t["strikes"])
     if not ok:
         t["verified_tree"] = None  # an earlier verify PASS does not outlive a failing check
+        if not is_locked(t) and not guard_only:
+            t["red_tree"] = tree  # what the tests were when they failed: see lock_tests
         why = "its own check passed, but it broke the " + broke if broke else (
             how_it_failed(run) if run and not run.ok and not run.empty else "")
         if why and is_locked(t) and changed and why not in (t.get("failed_with") or []):
@@ -7087,13 +7111,15 @@ def cmd_done(args):
             notes.append("Only documentation, comments or layout changed since verify (%s); the verification "
                          "still holds."
                          % ", ".join(doc_only[:5]))
-        dbg, prints, keys, gaps = [], [], [], []
+        dbg, prints, keys, gaps, old_tests = [], [], [], [], {}
         for s, p in changes:
             if s == "D":
                 continue
             own = not is_test(p, cfg) and not is_doc(p, cfg) and not VENDORED_RE.search(p)
             before = None
             for h in parse_hunks(tree_diff_text(repo, t["start_tree"], cur_tree, p)):
+                if h["rem"] and is_test(p, cfg):
+                    old_tests[p] = old_tests.get(p, 0) + len(h["rem"])
                 for ln in h["add"]:
                     if DEBUG_RE.search(ln):
                         dbg.append("%s: %s" % (p, trunc(ln.strip(), 80)))
@@ -7221,7 +7247,7 @@ def cmd_done(args):
                 store_protected_text(repo, region)
                 protected_now.append(p + " (tests)")
         t.update({"status": "done", "done_at": now_iso(), "commit": commit, "done_tree": cur_tree, "deferred": 0,
-                  "files": [p for p in paths if not is_doc(p, cfg)][:2000]})
+                  "files": [p for p in paths if not is_doc(p, cfg)][:2000], "old_tests": old_tests})
         for x in t.get("left_out") or []:
             d = find_task(st, x)
             if d:
@@ -8135,6 +8161,11 @@ def cmd_report(args):
     if seen:
         L += ["", "Marked as reviewed earlier (last %s; not you? then read them):" % ago(seen[-1].get("cleared"))] + [
             "- [%s] %s: %s" % (x["kind"], x.get("task") or "-", trunc(x["msg"], 160)) for x in seen[-30:]]
+    old_tests = [t for t in st["tasks"] if t.get("old_tests") and t["status"] == "done"]
+    if old_tests:
+        L += ["", "Older tests that were edited (lines changed or removed):"] + [
+            "- %s: %s" % (t["id"], few(["%s (%d line%s)" % (p, n, "s"[:n != 1]) for p, n in sorted(t["old_tests"].items())]))
+            for t in old_tests]
     stop = [t for t in st["tasks"] if t.get("stop_edits")]
     if stop:
         L += ["", "Code changed while STOP was on (STOP asks for tested hypotheses before more fixes):"] + [
