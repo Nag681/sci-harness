@@ -73,6 +73,8 @@ class TestScale(unittest.TestCase):
 
 
 class Sandbox(object):
+    newline = None  # line ends as this system writes them; "\n" where a shell script reads the files
+
     def __init__(self, testcase):
         self.tmp = tempfile.mkdtemp(prefix="sci-test-")
         testcase.addCleanup(shutil.rmtree, self.tmp, True)
@@ -99,7 +101,8 @@ class Sandbox(object):
     def write(self, rel, text):
         p = self.root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(textwrap.dedent(text) if text.startswith("\n") else text, encoding="utf-8")
+        with open(str(p), "w", encoding="utf-8", newline=self.newline) as f:
+            f.write(textwrap.dedent(text) if text.startswith("\n") else text)
         return p
 
     def read(self, rel):
@@ -3562,6 +3565,7 @@ class TestEnablers(unittest.TestCase):
     def hooked(self, hook, add=" "):
         """A repository with a commit hook, whose first of two tasks is done. Returns (sandbox, output of `done`)."""
         sb = Sandbox(self)
+        sb.newline = "\n"
         sb.write(".git/hooks/pre-commit", hook).chmod(0o755)
         sb.init()
         sb.ok("baseline")
