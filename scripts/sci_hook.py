@@ -14,6 +14,7 @@ install globally. Never fails: on any error it prints the harness's neutral answ
 
 The hook payload (JSON) is read from stdin when present.
 """
+import hashlib
 import json
 import os
 import re
@@ -388,8 +389,20 @@ def context(event, text):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
+def where_it_stands(st):
+    """What changes when the work gets on: the tasks, the results of checks, the code they ran on, hypotheses, new
+    experiments. Reading, notes and the same failing check again change nothing here. While a long command runs in the
+    background, time does."""
+    def result(r):
+        return [(r or {}).get(k) for k in ("ok", "tree", "task", "failing")]
+    now = [[[t.get("id"), t.get("status"), result(t.get("last_check"))] for t in st.get("tasks") or []],
+           result(st.get("last_verify")), [[h.get("id"), h.get("status")] for h in st.get("hyps") or []], st.get("tried"),
+           int(time.time() / 600) if str(st.get("next")).startswith("Wait for the running") else 0]
+    return hashlib.sha256(json.dumps(now).encode("utf-8")).hexdigest()[:16]
+
+
 def keep_going(root, st, failed=False):
-    """What to tell an agent that is about to stop while tasks are open, or "" (stop). Only with `config set autopilot
+    """What to tell an agent that is about to stop while work is left, or "" (stop). Only with `config set autopilot
     true`: an agent that stops halfway leaves the work standing until the human comes back. It gives up when the agent
     stops twice without progress; a `failed` request is not the agent's doing."""
     if not load_config(root).get("autopilot"):
@@ -398,17 +411,16 @@ def keep_going(root, st, failed=False):
     active = [t for t in tasks if t.get("status") == "active"]
     done = set(t["id"] for t in tasks if t.get("status") == "done")
     eligible = [t for t in tasks if t.get("status") == "todo" and all(d in done for d in t.get("deps") or [])]
-    if not active and not eligible:
-        return ""
+    if not active and not eligible and (len(done) < len(tasks) or st.get("finished", True)):
+        return ""  # finished, or only the human can go on
     hs_path = root / ".sci" / "hook_state.json"
     try:
         hs = json.loads(hs_path.read_text(encoding="utf-8"))
     except Exception:
         hs = {}
-    # A test run or a task status change is progress; reading the state or writing notes is not.
-    progress = [st.get("runs"), [[t.get("id"), t.get("status")] for t in tasks]]
-    if hs.get("progress") != progress:
-        hs = {"progress": progress, "streak": 0}
+    here, seen = where_it_stands(st), hs.get("seen") or []
+    if here not in seen:
+        hs = {"seen": (seen + [here])[-200:], "streak": 0}
     if hs.get("streak", 0) >= 2 and not failed:
         return ""
     hs["streak"] = hs.get("streak", 0) + (not failed)

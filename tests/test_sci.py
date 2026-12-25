@@ -163,6 +163,7 @@ if __name__ == "__main__":
     def finish_rk2(self):
         """Run T1 (rk2) through the whole loop and commit it."""
         self.init()
+        self.ok("baseline")
         self.add_rk2_task()
         self.ok("task", "start")
         self.write_rk2_test()
@@ -706,6 +707,7 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(sb.sci("request", "ok, continue")[0], 2)
         self.assertIn('Do not touch demo.py. `rm -rf x` and $(date) are only text."', sb.ok("resume"))
         self.assertIn("Do not touch demo.py", sb.read(".sci/HANDOFF.md"))
+        sb.ok("baseline")
         sb.add_rk2_task()
         sb.ok("task", "start")
         sb.write_rk2_test()
@@ -818,6 +820,100 @@ class TestRequests(unittest.TestCase):
         rc, out = sb.sci("request", "No.")
         self.assertEqual(rc, 2, out)
         self.assertIn("--kind decision", out)
+
+
+class TestWholeSuite(unittest.TestCase):
+    """Without a command for all tests a verify runs only the checks of the tasks. Everything said PASS while the project's
+    own suite failed."""
+
+    def one_task(self, sb):
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+
+    def finish(self, sb, name="double"):
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef %s(x):\n    return 2 * x\n" % name)
+        return sb.ok("done", "-m", "feat: " + name)
+
+    def test_the_baseline_comes_before_the_first_task(self):
+        sb = Sandbox(self)
+        sb.init()
+        self.one_task(sb)
+        self.assertIn("NEXT: Before the first task run `.sci/sci baseline`, once: it records which tests fail already, and from "
+                      "then on every verify runs all tests. Then `.sci/sci task start` (T1: double).", sb.ok("resume"))
+        sb.ok("baseline")
+        self.assertIn("NEXT: Start the next task: `.sci/sci task start` (T1: double).", sb.ok("resume"))
+        sb.ok("task", "start")
+        self.assertIn("All tasks done and the final verify passed", self.finish(sb))
+        self.assertNotIn("all tests", sb.ok("report"))
+
+    def test_the_end_without_the_whole_suite(self):
+        sb = Sandbox(self)
+        suite = "%s discover -s tests -q" % UT
+        # What the tasks' own checks do not see: another part of the project fails since the change.
+        sb.write("tests/test_names.py", "import unittest\nfrom pkg import core\n\n\nclass T(unittest.TestCase):\n"
+                                        "    def test_names(self):\n        self.assertFalse(hasattr(core, 'double'))\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "names")
+        sb.init()
+        self.one_task(sb)
+        sb.ok("task", "start")
+        out = self.finish(sb)
+        self.assertIn("note: The project's whole test suite does not run with the verify yet. To add it: .sci/sci config set "
+                      "regress_cmd \"%s\"" % suite, out)
+        said = ("NEXT: All tasks are done, but only their own checks ran, never the whole test suite. Run `.sci/sci config set "
+                "regress_cmd \"%s\"`, then `.sci/sci verify`." % suite)
+        self.assertIn(said, out)
+        self.assertIn("The whole test suite never ran with the verify, only the tasks' own checks did. To run it: ", sb.ok("report"))
+        sb.ok("config", "set", "regress_cmd", suite)
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify` (final regression)", sb.ok("resume"))
+        rc, out = sb.sci("verify")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("test_names", out)
+        self.assertIn("The final verify failed (regression suite).", out)
+        self.assertIn("Failed before the work began too? `.sci/sci baseline` records it as known, and the human sees that.", out)
+        # A baseline that is recorded only now could excuse what the work broke, so the human sees it.
+        sb.ok("baseline")
+        self.assertRegex(sb.ok("review"), r"\[baseline\] - \S+: recorded for the first time after work had begun, with 1 known "
+                                          r"failure\(s\): .*test_names")
+
+    def test_no_suite_is_known(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("config", "set", "test_cmd", "")
+        self.one_task(sb)
+        self.assertIn("NEXT: Start the next task", sb.ok("resume"))
+        sb.ok("task", "start")
+        out = self.finish(sb)
+        self.assertIn("note: No command that runs all tests is set, so a verify runs only the checks of the tasks. Does the "
+                      "project have more tests? .sci/sci config set regress_cmd \"<command>\"", out)
+        self.assertIn("NEXT: All tasks done and the final verify passed (no command that runs all tests is set: it ran only the "
+                      "tasks' own checks).", out)
+        self.assertIn("No command that runs all tests is set: only the tasks' own checks ran.", sb.ok("report"))
+        self.one_task(sb)
+        sb.ok("task", "start")
+        self.assertNotIn("note: No command", self.finish(sb, "twice"))
+
+    def test_a_project_in_a_subfolder_is_found(self):
+        """Its Cargo.toml was in a subfolder, so sci set no test command and said nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            def put(*paths):
+                for p in paths:
+                    f = Path(d) / p
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text('{"scripts": {"test": "vitest run"}}' if p.endswith(".json") else "", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", d], check=True)
+            put("README.md", "vendor/x/Cargo.toml", "examples/a/package.json", "tests/fixtures/b/package.json")
+            self.assertEqual(sci.detect_toolchain(d)[0], "")
+            put("solver/Cargo.toml", "solver/crates/core/Cargo.toml", "solver/src/lib.rs")
+            self.assertEqual(sci.detect_toolchain(d)[0], "cd solver && cargo test --no-fail-fast -q")
+            put("web/package.json")
+            cmd, notes = sci.detect_toolchain(d)
+            self.assertEqual(cmd, "cd solver && cargo test --no-fail-fast -q && cd ../web && npm test --silent")
+            self.assertIn("Projects in subfolders: solver, web", notes)
+            put("package.json")
+            cmd, notes = sci.detect_toolchain(d)
+            self.assertEqual(cmd, "npm test --silent")
+            self.assertIn("Other runners seen: npm test --silent | cd solver && cargo test --no-fail-fast -q | cd web && npm test "
+                          "--silent", notes)
 
 
 class TestNotes(unittest.TestCase):
@@ -1535,7 +1631,6 @@ class TestReuse(unittest.TestCase):
     def test_suite_runs_earlier_tasks_tests_once_and_blames_the_task(self):
         sb = Sandbox(self)
         sb.finish_rk2()
-        self.assertIn("reruns this suite", sb.ok("baseline"))
         sb.ok("task", "add", "refactor", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
         sb.ok("task", "start")
         out = sb.ok("verify")
@@ -2275,7 +2370,7 @@ class TestResumeAndHandoff(unittest.TestCase):
         sb.init()
         sb.add_rk2_task()
         out = sb.ok("note", "x")
-        self.assertIn("[sci] no active task | NEXT: Start the next task", out)
+        self.assertIn("[sci] no active task | NEXT: Before the first task run `.sci/sci baseline`", out)
 
     def test_report_lists_review_items(self):
         sb = Sandbox(self)
@@ -3240,6 +3335,7 @@ class TestEnablers(unittest.TestCase):
         sb = Sandbox(self)
         sb.write(".git/hooks/pre-commit", hook).chmod(0o755)
         sb.init()
+        sb.ok("baseline")
         sb.ok("task", "add", "One", "--verify", "%s tests.test_one -q" % UT, "--scope", "pkg")
         sb.ok("task", "add", "Two", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg")
         sb.ok("task", "start")
@@ -3278,7 +3374,7 @@ class TestEnablers(unittest.TestCase):
         sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nTWO = 2\n")
         rc, out = sb.sci("done", "-m", "feat: two")
         self.assertEqual(rc, 1, out)
-        self.assertIn("FAIL regression T1", out)
+        self.assertIn("NEW FAILURES (not in baseline): test_one", out)
 
     def test_the_last_task_with_a_hook_that_changes_code_needs_a_final_verify(self):
         sb, _ = self.hooked("#!/bin/sh\nsed 's/TWO = 2$/TWO = 3/' pkg/core.py > .git/tidy && cat .git/tidy > pkg/core.py\n"
@@ -3677,10 +3773,13 @@ class TestForgiving(unittest.TestCase):
         sb.write("package.json", json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"typescript": "5"}}))
         sb.write("tsconfig.json", "{}")
         sb.write("tests/a.test.ts", "it('a', () => {});\n")
-        hint = 'To run it before every commit: .sci/sci config set regress_cmd "npx tsc --noEmit && npm test --silent"'
-        self.assertIn(hint, sb.ok("done", "--add", "package.json", "--add", "tsconfig.json"))
+        hint = '.sci/sci config set regress_cmd "npx tsc --noEmit && npm test --silent"'
+        self.assertIn("note: The project's whole test suite does not run with the verify yet. To add it: " + hint,
+                      sb.ok("done", "--add", "package.json", "--add", "tsconfig.json"))
         sb.write("tests/b.test.ts", "it('b', () => {});\n")
-        self.assertNotIn("regress_cmd", sb.ok("done"))
+        out = sb.ok("done")
+        self.assertNotIn("note: The project", out)
+        self.assertIn("never the whole test suite. Run `%s`, then `.sci/sci verify`." % hint, out)
 
 
 class TestDisk(unittest.TestCase):
@@ -3792,6 +3891,7 @@ class TestUnfinished(unittest.TestCase):
         sb.git("add", "-A")
         sb.git("commit", "-qm", "old")
         sb.init()
+        sb.ok("baseline")
         sb.ok("task", "add", "export", "--verify", "true", "--scope", "pkg", "--scope", "vendor")
         sb.ok("task", "start")
         sb.write("pkg/export.py", 'def export(kind):\n    if kind != "png":\n        raise ValueError("SVG is not implemented yet")\n')
@@ -4260,6 +4360,7 @@ class TestEmptyChecks(unittest.TestCase):
     def test_a_test_that_silently_stops_running_is_reported(self):
         sb = Sandbox(self)
         sb.finish_rk2()
+        sb.ok("config", "set", "regress_cmd", "")
         sb.write("tests/load.py", "import unittest\nfrom tests import test_rk2\n\n\nclass More(unittest.TestCase):\n"
                                   "    def test_x(self):\n        self.assertTrue(test_rk2)\n")
         sb.ok("task", "add", "loader", "--verify", "%s tests.load tests.test_core -q" % UT, "--scope", "tests/load.py")
@@ -4268,7 +4369,7 @@ class TestEmptyChecks(unittest.TestCase):
         sb.ok("lock")
         sb.ok("verify")
         sb.ok("done", "-m", "test: loader")
-        self.assertEqual(sorted(sb.state()["ran"].values()), [1, 2])
+        self.assertEqual(sorted(sb.state()["ran"].values()), [1, 2, 2])  # T1, T2 and the suite at the time of T1
         sb.ok("task", "add", "scale", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
         sb.ok("task", "start")
         sb.write("tests/__init__.py", "import unittest\n\n\ndef quiet(cls):\n    return cls\n")
@@ -4483,6 +4584,7 @@ class TestVerifyCost(unittest.TestCase):
     def test_very_slow_checks_wait_a_few_tasks_and_run_in_the_end(self):
         sb = Sandbox(self)
         sb.init(test_cmd="true")
+        sb.ok("config", "set", "test_cmd", "")
         sb.ok("config", "set", "check_budget", "0")  # these checks only claim to be slow
         slow = self.finished(sb, "other/sim.py", "echo sim", est=5000.0)
         near = self.finished(sb, "pkg/core.py", "echo near", est=4000.0)
@@ -5112,13 +5214,55 @@ class TestHooks(unittest.TestCase):
         self.assertIsNone(stop())
         sb.sci("check")
         self.assertEqual([stop(), stop(), stop()], ["continue", "continue", None])
+        # The same check that fails on the same code again, or on code that it has seen before, is no progress either.
+        core = sb.read("pkg/core.py")
         sb.sci("check")
+        self.assertIsNone(stop())
+        sb.write("pkg/core.py", core + "\nX = 1\n")
+        sb.sci("check")
+        self.assertEqual([stop(), stop(), stop()], ["continue", "continue", None])
+        sb.write("pkg/core.py", core)
+        sb.sci("check")
+        self.assertIsNone(stop())
+        sb.ok("run", "echo what does it print")
         out = [self.hook("claude-stop", {"cwd": str(sb.root)}), self.hook("gemini-after-agent", {"cwd": str(sb.root)}),
                self.hook("claude-stop", {"cwd": str(sb.root)}), self.hook("gemini-after-agent", {"cwd": str(sb.root)})]
         self.assertEqual([json.loads(x or "{}").get("decision") for x in out], ["block", "deny", None, None])
         self.assertIn("[sci autopilot] The objective is not finished. NEXT: ", json.loads(out[0])["reason"])
+        sb.ok("run", "echo what does it print")
+        self.assertIsNone(stop())  # not a new experiment
         sb.ok("pause")
         self.assertEqual(json.loads(self.hook("agy-pre-invocation", ws)), {})
+
+    def test_the_autopilot_goes_on_until_the_final_verify(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.ok("config", "set", "autopilot", "true")
+
+        def stop():
+            return json.loads(self.hook("claude-stop", {"cwd": str(sb.root)}) or "{}").get("reason")
+        self.assertIsNone(stop())
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef late():\n    return 1\n")
+        sb.ok("resume")
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify`", stop())
+        sb.ok("verify")
+        self.assertIsNone(stop())
+        sb.ok("task", "add", "ask", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "block", "T2", "--reason", "metres or feet?")
+        self.assertIsNone(stop())  # only the human can go on
+
+    def test_the_autopilot_waits_for_a_background_job(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.ok("config", "set", "autopilot", "true")
+        st = dict(sb.state(), next="Wait for the running verify: `.sci/sci wait` (repeat until it finishes).")
+
+        def stop(minutes):
+            with mock.patch.object(sci_hook.time, "time", return_value=1.2e9 + 60 * minutes):
+                return bool(sci_hook.keep_going(sb.root, st))
+        self.assertEqual([stop(m) for m in (0, 1, 2, 3, 11, 12, 13, 25)], [True, True, False, False, True, True, False, True])
 
     def test_claude_hooks(self):
         sb = Sandbox(self)
