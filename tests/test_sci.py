@@ -755,6 +755,70 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), 22)
         self.assertLess(text.index("Port the tool"), text.index("panel 59"))
 
+    def saved(self, *said):
+        """What is listed after these messages: (who saved it, "hook" or "agent"; text), one a minute."""
+        repo = types.SimpleNamespace(backup_dir=Path(tempfile.mkdtemp(prefix="sci-req-")))
+        self.addCleanup(shutil.rmtree, str(repo.backup_dir), True)
+        for i, (src, text) in enumerate(said):
+            self.assertTrue(sci.add_request(repo, text, src, "2026-01-01T10:%02d:00Z" % i))
+        return repo, sci.load_requests(repo)
+
+    def test_one_changed_sign_is_a_correction_and_no_repetition(self):
+        for a, b in (("shift every label by +5", "shift every label by -5"), ("warn when a < b", "warn when a <= b"),
+                     ("port the solver to C++", "port the solver to C"), ("lint only *.rs", "lint only .rs"),
+                     ("name the function getURL", "name the function geturl"), ("delete the cache?", "delete the cache")):
+            for who in (("hook", "hook"), ("agent", "agent"), ("hook", "agent"), ("agent", "hook")):
+                repo, reqs = self.saved((who[0], a), (who[1], b))
+                self.assertEqual([(q["text"], q["times"]) for q in reqs], [(a, 1), (b, 1)], who)
+                self.assertRegex("\n".join(sci.request_lines(repo, {})), r"(?s)%s.*%s" % (re.escape(a), re.escape(b)))
+        _, reqs = self.saved(("hook", "Use tabs"), ("hook", "use  tabs!"), ("hook", "use spaces"), ("hook", "Use tabs."))
+        self.assertEqual([(q["text"], q["times"], q["last"][14:16]) for q in reqs], [("Use tabs", 3, "03"), ("use spaces", 1, "02")])
+
+    def test_a_long_message_is_kept_whole_and_shown_in_parts(self):
+        sb = Sandbox(self)
+        sb.init()
+        lines = ["%d. This row says how panel %d looks." % (i, i) for i in range(700)]
+        lines[350] = "Never change the file format of the archive."
+        ask = "\n".join(lines)
+        self.assertGreater(len(ask), 25000)
+        self.assertNotIn("left out", sb.ok("request", "-", stdin=ask))
+        self.assertIn("Never change the file format of the archive.", sb.ok("resume"))
+        got, cmd = "", ["request", "R1"]
+        for _ in range(9):
+            out = sb.ok(*cmd)
+            self.assertLess(len(out), 11000)  # the tools of some agents cut a longer output
+            m = re.search(r"\n\[characters \d+ to \d+ of %d; go on: \.sci/sci (request R1 --from \d+)\]\n$" % len(ask), out)
+            got += out[out.index("] ") + 2:m.start() if m else len(out) - 1]
+            if not m:
+                break
+            cmd = m.group(1).split()
+        self.assertEqual(got, ask)
+        with mock.patch.object(sci, "REQUEST_MAX", 1000):
+            _, reqs = self.saved(("hook", ask))
+        self.assertIn("characters left out ...]", reqs[0]["text"])
+        self.assertEqual(reqs[0]["n"], len(ask))
+
+    def test_only_the_agents_copy_of_a_part_is_left_out(self):
+        whole = "Ship the parser this week. Never touch the docs/ folder."
+        more = whole + " And the human said on the phone: keep Python 3.8."
+        for said, want in (
+                ((("hook", whole), ("agent", "Never touch the docs/ folder.")), [("R1", whole)]),
+                ((("hook", whole), ("agent", more)), [("R1", whole), ("R2", more)]),
+                ((("agent", more), ("hook", whole)), [("R1", more), ("R2", whole)]),
+                # Two copies of parts before the hook had saved the message; the numbers of the others stay what they were.
+                ((("agent", "Ship the parser this week."), ("agent", "Never touch the docs/ folder."), ("agent", "use tabs"),
+                  ("hook", whole)), [("R1", whole), ("R3", "use tabs")]),
+                ((("hook", whole), ("hook", "Never touch the docs/ folder.")), [("R1", whole), ("R2", "Never touch the docs/ folder.")])):
+            _, reqs = self.saved(*said)
+            self.assertEqual([(q["id"], q["text"]) for q in reqs], want)
+
+    def test_an_answer_alone_says_nothing_later(self):
+        sb = Sandbox(self)
+        sb.init()
+        rc, out = sb.sci("request", "No.")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("--kind decision", out)
+
 
 class TestLoop(unittest.TestCase):
     def test_full_loop_commits_only_task_files(self):

@@ -3663,7 +3663,8 @@ def anchor_line(st):
 # What the human asked for, in their own words. A summary drops rules first ("run the linter before each commit", "leave
 # the old API alone"), and a plan holds only what the agent made of them. Kept in the git directory, one JSON object per line: a hook
 # appends to it without touching the plan.
-REQUEST_MAX = 8000
+REQUEST_MAX = 200000  # characters of one message that are kept
+REQUEST_PART = 10000  # how many of them `request R1` prints at once: the tools of some agents cut a longer output
 ROUTINE_RE = re.compile(
     r"(?i)^(?:(?:ok(?:ay)?|yes|yep|yeah|no|nope|y|n|sure|fine|good|great|nice|cool|perfect|thanks?|thank you|please|pls|now|"
     r"and|then|so|go(?: on| ahead)?|continue|carry on|keep going|proceed|resume|next|done|hi|hello|hey|(?:from )?where "
@@ -3686,7 +3687,8 @@ def add_request(repo, text, src, t=None):
     rec = {"t": t or now_iso(), "src": src, "text": text}
     if len(text) > REQUEST_MAX:
         rec["n"] = len(text)
-        rec["text"] = "%s\n[... %d characters left out ...]\n%s" % (text[:6000], len(text) - 7500, text[-1500:])
+        rec["text"] = "%s\n[... %d characters left out ...]\n%s" % (
+            text[:REQUEST_MAX * 3 // 4], len(text) - REQUEST_MAX, text[-(REQUEST_MAX // 4):])
     path = requests_path(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(str(path), "a", encoding="utf-8") as f:
@@ -3694,31 +3696,51 @@ def add_request(repo, text, src, t=None):
     return True
 
 
+def said_in(part, whole):
+    """Whether `part` only repeats what `whole` says: whole sentences or lines of it, or a long beginning. Not when it stops
+    within a word: "port it to C" is no copy of "port it to C++"."""
+    i = whole.find(part) if len(part) > 20 else -1
+    if i < 0:
+        return False
+    before, after = whole[max(i - 2, 0):i], whole[i + len(part):][:1]
+    return (i == 0 or before[-1] == "\n" or before.strip()[-1:] in (".", "!", "?", ":", ";")) and (
+        after in ("", "\n", ".", "!") or i == 0 and len(part) >= 100 and after == " ")
+
+
 def load_requests(repo):
-    """[{id, t, last, times, src, text}], in the order they were first said. A message said again counts up; the
-    agent's copy of a message that a hook saved, or a part of it, is left out."""
+    """[{id, t, last, times, src, text, n}], in the order they were first said. A message said again counts up, but only the
+    same one: a single sign can be the whole correction (+5, -5). The agent's copy of a message that a hook saved, or of a
+    part of it, is left out."""
     res, seen = [], {}
     for ln in (read_text(requests_path(repo)) or "").splitlines():
         try:
             rec = json.loads(ln)
-            key = " ".join(re.findall(r"\w+", rec["text"].lower())) or rec["text"]
+            flat = "\n".join(x for x in (" ".join(y.split()) for y in rec["text"].splitlines()) if x).rstrip(" .!")
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-        q = seen.get(key) or next((x for k, x in seen.items() if rec.get("src") != x["src"] and len(key) > 20
-                                   and (key in k or k in key)), None)
+        key, hook = flat[:1].lower() + flat[1:].replace("\n", " "), rec.get("src") == "hook"
+        new = {"t": rec.get("t") or "", "last": rec.get("t") or "", "src": rec.get("src"), "text": rec["text"],
+               "n": rec.get("n") or len(rec["text"]), "flat": flat}
+        q, copies = seen.get(key), []
+        if q is None and hook:
+            copies = [x for x in res if x["src"] != "hook" and said_in(x["flat"], flat)]
+            q = copies[0] if copies else None
+        elif q is None:
+            q = next((x for x in res if x["src"] == "hook" and said_in(flat, x["flat"])), None)
         if q is None:
-            seen[key] = q = {"id": "R%d" % (len(res) + 1), "t": rec.get("t") or "", "times": 0, "src": rec.get("src"),
-                             "text": rec["text"], "n": rec.get("n") or len(rec["text"])}
-            res.append(q)
-        elif rec.get("src") == "hook" and q["src"] != "hook":
-            q.update(src="hook", text=rec["text"], n=rec.get("n") or len(rec["text"]))
+            res.append(dict(new, id="R%d" % (len(res) + 1), times=1))
+            seen[key] = res[-1]
+        elif hook and q["src"] != "hook":  # the human's own words take the place of the agent's copy of them
+            for k in [k for k, x in seen.items() if x in copies]:
+                del seen[k]
+            for x in copies[1:]:
+                x["part"] = True  # not removed: the numbers of the others must not change
+            q.update(new)
             seen[key] = q
-            continue
-        elif rec.get("src") != q["src"]:
-            continue
-        q["times"] += 1
-        q["last"] = rec.get("t") or ""
-    return res
+        elif hook == (q["src"] == "hook"):
+            q["times"] += 1
+            q["last"] = new["last"]
+    return [q for q in res if not q.get("part")]
 
 
 def digest(text, width):
@@ -7751,18 +7773,26 @@ def cmd_request(args):
     if not words or all(re.match(r"(?i)r\d+$", w) for w in words):
         reqs = [q for q in load_requests(repo) if not words or q["id"] in [w.upper() for w in words]]
         for q in reqs:
+            i, text = max(args.start - 1, 0) if words else 0, q["text"]
+            end = i + REQUEST_PART
             print("%s [%s%s] %s" % (q["id"], q["last"][:10], ", said %d times" % q["times"] if q["times"] > 1 else "",
-                                    q["text"] if words else digest(q["text"], 400)))
+                                    text[i:end] if words else digest(text, 400)))
+            if words and end < len(text):
+                print("[characters %d to %d of %d; go on: .sci/sci request %s --from %d]" % (i + 1, end, len(text), q["id"], end + 1))
         if not reqs:
             print("No such request." if words else "Nothing saved yet. Save each message of the human that asks for "
                   "something: " + SAVE_REQUEST)
         return 0
     if not add_request(repo, " ".join(words), "agent"):
         refuse("This asks for nothing (empty, or a word like \"continue\").",
-               "Save the human's request as they wrote it: " + SAVE_REQUEST)
+               "Save the human's request as they wrote it: %s An answer to a question of yours? Save both: `.sci/sci note "
+               "\"<question>: <answer>\" --kind decision`." % SAVE_REQUEST)
     with locked(store):
         store.log("REQUEST", msg=trunc(" ".join(words), 200))
         store.save()
+    if len(" ".join(words)) > REQUEST_MAX:
+        print("note: only its first %d and last %d characters were kept. Is it a file? Then name its path in a request."
+              % (REQUEST_MAX * 3 // 4, REQUEST_MAX // 4))
     print("Saved. `.sci/sci resume` shows it from now on, also after a summary.")
     footer(store)
     return 0
@@ -8600,6 +8630,7 @@ def build_parser():
     s.set_defaults(fn=cmd_hyp)
     s = sub.add_parser("request", aliases=["requests"])
     s.add_argument("text", nargs="*")
+    s.add_argument("--from", type=int, default=1, dest="start")
     s.set_defaults(fn=cmd_request)
     s = sub.add_parser("note")
     s.add_argument("text", nargs="*")
