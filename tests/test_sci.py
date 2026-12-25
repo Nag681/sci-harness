@@ -265,6 +265,35 @@ class TestInit(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("WARNING: state.json was missing or corrupt", out)
         self.assertIn("Add rk2 integrator", out)
+        # state.json.bak is from the save before the last one; the copy in the git directory has everything.
+        self.assertIn("units are SI", out)
+        sb.ok("note", "angles are in radians")
+        for damaged in (sb.root / ".sci" / "state.json", sb.root / ".git" / "sci-backup" / "state.json"):
+            damaged.write_text("")
+        out = sb.ok("resume")
+        self.assertIn("units are SI", out)
+        self.assertNotIn("radians", out)
+
+    def test_what_an_older_sci_called_a_pass_runs_again(self):
+        """Before 3.5 a command whose exit code came from `| tail`, or that ran no test, passed."""
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef double(x):\n    return 2 * x\n")
+        sb.ok("lock")
+        sb.ok("verify")
+        self.assertIn("reused", sb.ok("verify"))
+        st = sb.state()
+        for version, again in (("3.5.0", False), ("3.4.2", True)):
+            for p in (".sci/state.json", ".git/sci-backup/state.json"):
+                sb.write(p, json.dumps(dict(st, version=version)))
+            out = sb.ok("resume")
+            self.assertEqual("verify: never" in out, again, out)
+            self.assertEqual(sb.state()["passes"] == {}, again)
+        out = sb.ok("done", "-m", "feat: double")
+        self.assertIn("PASS task T2", out)
+        self.assertNotIn("reused", out)
 
     def test_not_a_git_repo_refuses_with_instruction(self):
         d = tempfile.mkdtemp()
@@ -1016,10 +1045,15 @@ class TestLoop(unittest.TestCase):
         out = sb.ok("hyp", "add", "k2 uses the wrong slope")
         self.assertIn("STOP still active", out)
         sb.ok("hyp", "add", "update is first order (no averaging)")
-        out = sb.ok("hyp", "confirm", "H2", "the code has a single slope")
-        self.assertIn("STOP still active: need an experiment", out)  # a verdict alone does not lift it
+        # A verdict before any experiment is a guess, and `resume` would show it as tested from then on.
+        rc, out = sb.sci("hyp", "confirm", "H2", "the code has a single slope")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED: No experiment has run since STOP began, so a verdict on H2 would be a guess.", out)
+        self.assertIn("`.sci/sci run \"<probe>\"`, then .sci/sci hyp confirm H2 \"<what it showed>\"", out)
+        self.assertEqual([h["status"] for h in sb.state()["hyps"]], ["open", "open"])
         out = sb.ok("run", "%s -c \"print('order 1.0')\"" % PYQ)
-        self.assertIn("STOP cleared", out)
+        self.assertIn("STOP still active: need refute or confirm at least one", out)
+        self.assertIn("STOP cleared", sb.ok("hyp", "confirm", "H2", "the code has a single slope"))
         sb.ok("hyp", "refute", "H1", "there is no k2 at all")
         out = sb.ok("resume")
         self.assertIn("RULED OUT", out)
@@ -1514,6 +1548,53 @@ class TestGoldenAndBaseline(unittest.TestCase):
         self.assertIn("LOOSENED", out)
         self.assertEqual(sb.state()["review"][-1]["kind"], "tolerance-loosened")
         sb.ok("golden", "check")
+
+    def test_a_golden_check_that_fails_takes_the_verify_back(self):
+        """Its numbers can change without an edit: other data, another library. `done` committed on the PASS from before."""
+        sb = Sandbox(self)
+        sb.write(".gitignore", "scale.txt\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "ignore the data")
+        sb.write("scale.txt", "3.5\n")
+        sb.init()
+        sb.ok("baseline")
+        sb.ok("golden", "add", "scale", "--cmd", "%s -c \"print(open('scale.txt').read())\"" % PYQ)
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef double(x):\n    return 2 * x\n")
+        sb.ok("lock")
+        sb.ok("verify")
+        sb.write("scale.txt", "7.5\n")
+        rc, out = sb.sci("golden", "check")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("NEXT: Verified", out)
+        rc, out = sb.sci("done", "-m", "feat: double")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NEXT: Golden scale changed.", out)
+        sb.write("scale.txt", "3.5\n")
+        sb.ok("golden", "check")
+        self.assertIn("All tasks done and the final verify passed", sb.ok("done", "-m", "feat: double"))
+        # The same after the last task: a report with "PASS" and "scale not OK" says both.
+        sb.write("scale.txt", "7.5\n")
+        rc, out = sb.sci("golden", "check")
+        self.assertIn("NEXT: The final verify failed: golden scale changed.", out)
+        self.assertIn("Last verify: FAIL", sb.ok("report"))
+        sb.write("scale.txt", "3.5\n")
+        self.assertIn("NEXT: All tasks done. Run `.sci/sci verify` (final regression)", sb.ok("golden", "check"))
+
+    def test_tolerances_are_finite_numbers_from_0_up(self):
+        """With an infinite one every change passes."""
+        sb = Sandbox(self)
+        sb.init()
+        for opt, v in (("--atol", "inf"), ("--rtol", "nan"), ("--rtol=-1", None)):
+            rc, out = sb.sci("golden", "add", "e", "--cmd", "echo 7.5", *[x for x in (opt, v) if x])
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED: A tolerance is a finite number from 0 up", out)
+        sb.ok("golden", "add", "e", "--cmd", "echo 7.5")
+        for action in ("update", "retol"):
+            rc, out = sb.sci("golden", action, "e", "--atol", "inf", "--reason", "it changes from run to run")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("REFUSED: A tolerance is a finite number from 0 up", out)
 
     def test_golden_warns_about_exact_zeros_with_atol_zero(self):
         sb = Sandbox(self)
@@ -2336,6 +2417,86 @@ class TestResumeAndHandoff(unittest.TestCase):
         self.assertIn("use Ralston weights", handoff)
         self.assertIn("positions in metres", handoff)
 
+    def test_a_check_from_before_the_last_edit_is_not_called_current(self):
+        """After a summary the agent has only this text. It said "Check passes" although the code was broken since."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.add_rk2_task()
+        sb.ok("task", "start")
+        sb.write_rk2_test()
+        self.assertEqual(sb.sci("check")[0], 1)
+        sb.ok("lock")
+        sb.write_rk2(good=False)
+        self.assertEqual(sb.sci("check")[0], 1)
+        self.assertIn("NEXT: Fix the code (not the tests)", sb.ok("resume"))
+        good = sb.read("pkg/core.py")
+        sb.write("pkg/core.py", good.split("def rk2")[0])
+        sb.write_rk2()
+        good, out = sb.read("pkg/core.py"), sb.ok("resume")
+        self.assertRegex(out, r"last check: FAIL \S+ ago, and files changed since \|")
+        self.assertIn("NEXT: Files changed since the last check, which failed: the fix may be in them already. Run `.sci/sci "
+                      "check`.", out)
+        self.assertIn("NEXT: Check passes. If T1 is complete:", sb.ok("check"))
+        self.assertIn("NEXT: Check passes. If T1 is complete:", sb.ok("resume"))
+        sb.write("pkg/core.py", good.replace("rate", "rat"))
+        out = sb.ok("resume")
+        self.assertRegex(out, r"last check: PASS \S+ ago, and files changed since \|")
+        self.assertIn("NEXT: Files changed since the last check, which passed. Run `.sci/sci check`.", out)
+        self.assertNotIn("Check passes", out)
+        # Without a look at the files (the short form is for hooks) nothing says that they are the same.
+        self.assertIn("NEXT: The last check passed. If T1 is complete:", sb.ok("note", "rk2 needs two slopes"))
+        out = sb.ok("restore", "--to", "start")
+        self.assertIn("NEXT: Files changed since the last check, which passed. Run `.sci/sci check`.", out)
+        self.assertNotIn("Check passes", sb.ok("resume"))
+
+    def test_the_report_says_when_the_last_verify_is_out_of_date(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        said = "Files changed since then, and no verify has covered them: "
+        self.assertNotIn(said, sb.ok("report"))
+        sb.write("README.md", "# A demo\n")
+        self.assertNotIn(said, sb.ok("report"))
+        sb.write("pkg/core.py", sb.read("pkg/core.py").replace("rate", "rat", 1))
+        self.assertIn(said + "pkg/core.py. To do that: .sci/sci verify", sb.ok("report"))
+        sb.write("pkg/core.py", sb.read("pkg/core.py").replace("rat", "rate", 1))
+        sb.ok("golden", "add", "e", "--cmd", "%s demo.py" % PYQ)
+        self.assertIn("What a verify runs (the suite, the build, a reference output) was changed since then, and no verify ran with "
+                      "it. To do that: .sci/sci verify", sb.ok("report"))
+        sb.ok("verify")
+        self.assertNotIn("To do that", sb.ok("report"))
+
+    def test_the_report_names_a_check_that_was_left_for_later(self):
+        sb = Sandbox(self)
+        sb.finish_rk2()
+        sb.ok("config", "set", "regress_cmd", "")
+        sb.ok("config", "set", "test_cmd", "")
+        sb.ok("task", "add", "slow", "--verify", "echo slow", "--scope", "pkg/slow.py")
+        sb.ok("task", "start")
+        sb.write("pkg/slow.py", "")
+        sb.ok("done", "-m", "chore: slow")
+        sb.ok("config", "set", "verify_budget", "1")
+        st = sb.state()
+        st["durations"]["cmd:echo slow"] = 60.0
+        for p in (".sci/state.json", ".git/sci-backup/state.json"):
+            sb.write(p, json.dumps(st))
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef double(x):\n    return 2 * x\n")
+        self.assertIn("LATER: regression T2", sb.ok("done", "-m", "feat: double"))
+        self.assertIn("It left the check of T2 for the final verify, which has not run yet: .sci/sci verify", sb.ok("report"))
+        sb.ok("verify")
+        self.assertNotIn("has not run yet", sb.ok("report"))
+
+    def test_the_report_marks_a_request_that_came_after_the_last_task(self):
+        sb = Sandbox(self)
+        sb.init()
+        sb.ok("request", "Add an RK2 integrator with a convergence test")
+        sb.finish_rk2()
+        self.assertNotIn("after the last task", sb.ok("report"))
+        time.sleep(1.1)  # sci keeps whole seconds
+        sb.ok("request", "Now add an RK4 integrator too")
+        self.assertIn('- R2 (said after the last task was done): "Now add an RK4 integrator too"', sb.ok("report"))
+
     def test_resume_notes_a_newer_installed_sci(self):
         sb = Sandbox(self)
         sb.init()
@@ -2784,6 +2945,10 @@ class TestUnits(unittest.TestCase):
         self.assertEqual(rc, 1)
         rc = sci.main(["order", "--h", "0.025", "0.05", "0.1", "--err", "6.25e-4", "2.5e-3", "1e-2", "--expect", "2"])
         self.assertEqual(rc, 0)
+        for bad in (["--n", "0", "1", "--err", "1", "0.5"], ["--h", "1", "0.5", "--err", "nan", "1"],
+                    ["--h", "1", "0.5", "--err", "inf", "1"], ["--h", "1", "1", "--err", "2", "1"],
+                    ["--h", "1", "-0.5", "--err", "2", "1"]):
+            self.assertEqual(sci.main(["order"] + bad), 2, bad)
 
     def test_glob_matching(self):
         self.assertTrue(sci.match_any("src/heat/solver.py", ["src/heat"]))
@@ -3127,7 +3292,12 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(sb.read("build.log").count("built"), 2)
         sb.ok("config", "set", "build_cmd", "echo rebuilt-with-new-flags >> build.log")
         sb.ok("check")  # same sources, different build: it runs
-        self.assertIn("rebuilt-with-new-flags", sb.read("build.log"))
+        self.assertEqual(sb.read("build.log").count("rebuilt-with-new-flags"), 1)
+        sb.ok("lock", "--none", "the build is the test")
+        sb.ok("verify")
+        self.assertEqual(sb.read("build.log").count("rebuilt-with-new-flags"), 1)
+        sb.ok("verify", "--fresh")  # it reuses nothing, so not what an earlier build left behind either
+        self.assertEqual(sb.read("build.log").count("rebuilt-with-new-flags"), 2)
 
 
 FAKE_SUITE = '''\
@@ -3300,6 +3470,65 @@ class TestEnablers(unittest.TestCase):
         sb.ok("lock", "--none", "a refactor guarded by existing tests")
         sb.ok("lock", "tests/test_core.py")
         self.assertIsNone(sb.state()["tasks"][0]["lock_none"])
+
+    def test_a_large_new_file_of_the_task_is_not_left_out_of_the_commit(self):
+        """sci keeps large untracked files out of its snapshots. The commit went without the data its test reads."""
+        sb = Sandbox(self)
+        sb.init()
+        sb.write("data/old.txt", "x" * 600000)  # the human's
+        sb.ok("task", "add", "data", "--verify", "%s tests.test_data -q" % UT, "--scope", "data")
+        sb.ok("task", "start")
+        sb.write("data/big.txt", "x" * 600000)
+        sb.write("tests/test_data.py", "import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_size(self):\n"
+                                       "        self.assertEqual(os.path.getsize('data/big.txt'), 600000)\n")
+        rc, out = sb.sci("done", "-m", "feat: data")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("REFUSED: The commit would lack data/big.txt (0.6 MB): sci leaves new files above 512 KB out.", out)
+        self.assertIn("Does the project need it? `.sci/sci done -m \"feat: data\" --add data/big.txt`. Did a program write it? "
+                      "Put it in .gitignore, then `.sci/sci done -m \"feat: data\"`.", out)
+        self.assertNotIn("PASS task", out)  # said before a long verify, not after it
+        sb.ok("done", "-m", "feat: data", "--add", "data/big.txt")
+        self.assertEqual(sb.git("ls-files", "data").split(), ["data/big.txt"])
+        sb.ok("task", "add", "more", "--verify", "%s tests.test_core -q" % UT, "--scope", "data")
+        sb.ok("task", "start")
+        sb.write("data/out.txt", "x" * 600000)
+        self.assertEqual(sb.sci("done", "-m", "feat: more")[0], 2)
+        sb.write(".gitignore", "data/out.txt\n")
+        sb.ok("done", "-m", "feat: more")
+
+    def test_new_code_that_uses_a_file_git_does_not_have(self):
+        """It works here and fails in every clone."""
+        sb = Sandbox(self)
+        for p, text in (("params.txt", "5\n"), ("scales.py", "TWO = 2\n"), ("notes.txt", "mine\n"), ("old/core.py", "")):
+            sb.write(p, text)
+        sb.init()
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", "from scales import TWO\n" + sb.read("pkg/core.py") +
+                 "\n\ndef double(x):\n    return TWO * x * int(open('params.txt').read())  # see core.py\n")
+        out = sb.ok("done", "-m", "feat: double")
+        self.assertIn("note: The new code names params.txt, scales.py, which git does not have, so it works only here. Needed? "
+                      "`git add params.txt scales.py`, then `git commit -m \"Add params.txt, scales.py\"`.", out)
+        self.assertNotIn("notes.txt", out)
+        # `--add` was silently ignored for a file that had not changed since the task began.
+        sb.ok("task", "add", "twice", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef twice(x):\n    return x + x\n")
+        out = sb.ok("done", "-m", "feat: twice", "--add", "params.txt", "--add", "scales.py")
+        self.assertNotIn("which git does not have", out)
+        self.assertEqual(sb.git("show", "--name-only", "--format=", "HEAD").split(), ["params.txt", "pkg/core.py", "scales.py"])
+
+    def test_edits_from_before_the_task_in_its_commit_are_listed(self):
+        """git commits whole files, so an edit of the human in the same file goes along."""
+        sb = Sandbox(self)
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\nMINE = 1\n")
+        sb.init()
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py")
+        sb.ok("task", "start")
+        sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef double(x):\n    return 2 * x\n")
+        sb.ok("done", "-m", "feat: double")
+        self.assertIn("[earlier-edits] T1", sb.ok("review"))
+        self.assertIn("pkg/core.py had uncommitted edits before T1 began; its commit has them too", sb.ok("report"))
 
     def test_a_rejected_commit_leaves_the_index_as_it_was(self):
         sb = Sandbox(self)
@@ -4356,6 +4585,47 @@ class TestEmptyChecks(unittest.TestCase):
             self.assertIn("NO TEST RAN", out)
             self.assertIn("NEXT: No test ran, so nothing was checked.", out)
         self.assertEqual(sb.state()["tasks"][0]["strikes"], 0)
+
+    def test_a_project_without_tests_can_begin(self):
+        """`baseline` before the first task, as NEXT says, and then no task could be finished: "no tests ran" is an error for
+        many runners, and it counted as a failure of the task's code."""
+        for cmd in ("echo no tests ran in 0.00s; exit 5", "echo Ran 3 tests in 0.001s; echo 'OK (skipped=3)'"):
+            sb = Sandbox(self)
+            sb.init(test_cmd=cmd)
+            out = sb.ok("baseline")
+            self.assertIn("NO TEST RAN: `%s` found none%s." % (cmd, "" if "exit" in cmd else " (3 filtered out or skipped)"), out)
+            self.assertIn("Does the project have tests? Then set the command that runs them: .sci/sci baseline --cmd "
+                          "\"<command>\". Has it none yet? Fine: the tests that the tasks add run with it from now on.", out)
+            self.assertNotIn("WARNING", out)
+            self.assertNotIn("green", out)
+            sb.ok("task", "add", "double", "--verify", "%s -c \"from pkg.core import double; assert double(2) == 4\"" % PYQ,
+                  "--scope", "pkg/core.py")
+            sb.ok("task", "start")
+            sb.write("pkg/core.py", sb.read("pkg/core.py") + "\n\ndef double(x):\n    return 2 * x\n")
+            out = sb.ok("done", "-m", "feat: double")
+            self.assertIn("PASS regression suite: no test ran in it%s, so only the tasks' own checks count" % (
+                "" if "exit" in cmd else " (3 filtered out or skipped)"), out)
+            self.assertIn("The test suite ran no test: only the tasks' own checks show that this works.", sb.ok("report"))
+            self.assertIn("no test ran in it", sb.ok("verify"))  # said each time, never reused
+
+    def test_a_suite_that_loses_all_its_tests_fails(self):
+        sb = Sandbox(self)
+        sb.write("suite.txt", "Ran 3 tests in 0.001s\nOK\n")
+        sb.git("add", "-A")
+        sb.git("commit", "-q", "-m", "suite")
+        sb.init(test_cmd="%s -c \"print(open('suite.txt').read())\"" % PYQ)
+        sb.ok("baseline")
+        sb.ok("task", "add", "double", "--verify", "%s tests.test_core -q" % UT, "--scope", "pkg/core.py", "--scope", "suite.txt")
+        sb.ok("task", "start")
+        sb.write("suite.txt", "Ran 0 tests in 0.000s\nOK\n")
+        rc, out = sb.sci("done", "-m", "feat: double")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("NO TEST RAN: the suite ran 3 tests before.", out)
+        self.assertEqual(sb.state()["tasks"][0]["strikes"], 0)
+        # Removed because the human asked for it: a new baseline takes it, and the human sees it.
+        sb.ok("baseline", "--force")
+        self.assertRegex(sb.ok("review"), r"\[baseline\] T1 \S+: recorded again: the suite ran 3 tests before, and now none")
+        sb.ok("done", "-m", "chore: no tests")
 
     def test_a_test_that_silently_stops_running_is_reported(self):
         sb = Sandbox(self)

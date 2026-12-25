@@ -548,10 +548,15 @@ def upgrade_task(t):
 
 
 def upgrade_state(st):
+    old = version_key(st.get("version")) < (3, 5)  # it took `cmd | tail` and a run without any test for a PASS
     for k, v in new_state("").items():
         st.setdefault(k, v)
+    if old:
+        st["passes"] = {}
     for t in st["tasks"]:
         upgrade_task(t)
+        if old and t["status"] == "active":
+            t["verified_tree"] = None
     return st
 
 
@@ -657,17 +662,20 @@ class Store:
         return self.state_path.exists()
 
     def _read_json(self, path, label):
-        cands = [path, path.with_name(path.name + ".bak"), self.repo.backup_dir / path.name]
-        for i, c in enumerate(cands):
-            try:
-                with open(str(c), encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
-                continue
-            if i > 0:
-                self.warnings.append("%s was missing or corrupt; recovered it from %s" % (label, c))
-            return data
-        return None
+        # The copy in the git directory is from the last save, state.json.bak from the one before: with that one a finished
+        # task was active again. Where the git directory cannot be written (a sandbox) its copy is the older one.
+        found = []
+        for c in (path, self.repo.backup_dir / path.name, path.with_name(path.name + ".bak")):
+            with contextlib.suppress(OSError, ValueError):
+                data = json.loads(c.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and c == path:
+                    return data
+                found += [(c, data)] if isinstance(data, dict) else []
+        if not found:
+            return None
+        c, data = max(found, key=lambda x: str(x[1].get("updated") or ""))  # the first of two that are as new
+        self.warnings.append("%s was missing or corrupt; recovered it from %s" % (label, c))
+        return data
 
     def _outside_edits(self, path, now=None):
         """What differs in `path` (state.json, config.json), or in the text `now` for it, from the copy sci saved last in
@@ -991,8 +999,10 @@ def still_verified(store, live_tree):
     """Whether the last verify still holds on snapshot `live_tree`: the active task's verify, or with no active task
     the final one."""
     t = active_task(store.st)
-    if t:
-        return verified_changes_since(store, t, live_tree) is not None
+    return verified_changes_since(store, t, live_tree) is not None if t else last_verify_holds(store, live_tree)
+
+
+def last_verify_holds(store, live_tree):
     lv = store.st.get("last_verify") or {}
     if not lv.get("tree") or lv.get("sig") not in (None, gate_sig(store.st, store.cfg)):
         return False
@@ -1176,8 +1186,9 @@ class Run(object):
         self.ok = (rc == 0 and not timed_out)
         self.lines = lines
         self.ran = tests_ran(lines, cmd)
-        self.empty = False  # a task's check during which no test ran, whatever its exit code (set by run_cmd)
+        self.empty = False  # no test ran, whatever its exit code (set by run_cmd)
         self.note = ""      # what to say before its result (set by run_suite)
+        self.had = ""       # of a suite in which no test ran: what ran before (set by judge_suite)
         self.hidden = 0     # failed tests its output reports although it exited 0 (set by run_cmd)
         self.failing = extract_failures(lines)
         self.summary = extract_summary(lines)
@@ -1483,21 +1494,28 @@ def run_cmd(store, cmd, kind, task_id=None, timeout=900):
         with contextlib.suppress(OSError):
             stale.unlink()
     r = Run(n, cmd, rc, secs, log, timed_out, read_log_lines(log))
-    if r.ok and r.ran and r.ran[0] == 0 and kind in ("check", "verify"):
-        r.ok, r.empty = False, True
-    elif kind in ("check", "verify") and not r.ok and not timed_out and not (r.ran and r.ran[0]) and not r.failing:
+    suite, one = kind in ("regress", "baseline"), kind in ("check", "verify")
+    if r.ok and r.ran and r.ran[0] == 0 and (suite or one):
+        r.ok, r.empty = suite, True  # for a suite judge_suite decides
+    elif (suite or one) and not (r.ok or timed_out or r.failing or r.ran and r.ran[0]):
         r.empty = any(NO_TESTS_RE.search(ln.strip()) for ln in r.lines[1:]) and not failure_count(r.lines)
     elif r.ok and judged and failure_count(r.lines):
         r.ok, r.hidden = False, failure_count(r.lines)
     return r
 
 
+def left_out(r):
+    return " (%d filtered out or skipped)" % r.ran[1] if r.ran and r.ran[1] else ""
+
+
 def empty_text(r):
-    left = " (%d filtered out or skipped)" % r.ran[1] if r.ran and r.ran[1] else ""
+    if r.had:
+        return ("NO TEST RAN: the suite ran %s before. Were they moved, or does something (a skip, a filter, a setting) leave them "
+                "all out%s? If another command runs them now: .sci/sci config set regress_cmd \"<command>\"" % (r.had, left_out(r)))
     return ("NO TEST RAN: %s ran 0 tests%s, so it proves nothing. Write the "
             "test it names, or correct the name (.sci/sci task amend <ID> --verify \"...\" --reason \"...\"). In Rust, "
             "tests in a file that no `mod` line declares are never compiled."
-            % ("the test runner" if r.rc else "the command exited 0, but its test runner", left))
+            % ("the test runner" if r.rc else "the command exited 0, but its test runner", left_out(r)))
 
 
 def report_run(repo, cfg, r, label, quiet_pass=False):
@@ -3483,9 +3501,16 @@ SAVE_REQUEST = ('.sci/sci request "<their message>"' if WINDOWS else
                 ".sci/sci request - <<'END_REQUEST' (next lines: their message, then a line END_REQUEST).")
 
 
-def finish_text(t):
-    return ("Check passes. If %s is complete: `.sci/sci done -m \"<type>: <summary>\"` (it locks the tests, runs the full "
-            "verify, commits and starts the next task). If not: the next small step, then `.sci/sci check`." % t["id"])
+def finish_text(t, live_tree):
+    return ("%s. If %s is complete: `.sci/sci done -m \"<type>: <summary>\"` (it locks the tests, runs the full "
+            "verify, commits and starts the next task). If not: the next small step, then `.sci/sci check`."
+            % ("Check passes" if live_tree else "The last check passed", t["id"]))
+
+
+def files_moved(t, live_tree, live_ok):
+    """Whether the files are known to differ from those that the last check of `t` saw."""
+    lc = t.get("last_check") or {}
+    return bool(lc.get("restored") or live_tree and lc.get("tree") not in (None, live_tree) and not live_ok)
 
 
 FINISHED = "All tasks done and the final verify passed"
@@ -3527,6 +3552,9 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         if rewrote_next(t, cfg):
             return rewrote_next(t, cfg)
         lc = t.get("last_check")
+        if files_moved(t, live_tree, live_ok):
+            return "Files changed since the last check, which %s. Run `.sci/sci check`." % (
+                "passed" if lc.get("ok") else "failed: the fix may be in them already")
         if lc and lc.get("empty"):
             return ("No test ran, so nothing was checked. Write the test that the verify command names, or correct the "
                     "name (`.sci/sci task amend %s --verify \"...\" --reason \"...\"`), then `.sci/sci check`." % t["id"])
@@ -3541,7 +3569,7 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
                 return ("Read the code (.sci/sci find <symbol>), write or pick the acceptance test, then `.sci/sci check` "
                         "(FAIL expected for new behavior, PASS for a refactor).")
             if lc.get("ok"):
-                return finish_text(t)
+                return finish_text(t, live_tree)
             return ("If the check fails for the expected reason (feature missing, not a broken test), lock the "
                     "acceptance tests: `.sci/sci lock`, then implement in small steps.")
         if lc is None or not lc.get("ok"):
@@ -3574,7 +3602,7 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
             return "Fix the code (not the tests), then `.sci/sci check`. Strike %d/3." % t.get("strikes", 0)
         if p and p.get("passed_tree") != lc.get("tree"):
             return "Run `.sci/sci check`: it also reruns what failed (%s)." % p["label"]
-        return finish_text(t)
+        return finish_text(t, live_tree)
     nxt = next_eligible(st)
     if nxt:
         start = "`.sci/sci task start` (%s: %s)." % (nxt["id"], trunc(nxt["title"], 70))
@@ -5150,7 +5178,8 @@ def cmd_resume(args):
             lv = ("on current files" if live_tree == t["verified_tree"] else
                   "on current code (only docs, comments or layout changed since)" if live_ok else
                   "STALE (files changed since)") + ("" if t.get("verified_full") else ", but not complete")
-        L.append("  last check: %s | strikes %d/3 | verify: %s" % (check_state(t), t.get("strikes", 0), lv))
+        L.append("  last check: %s%s | strikes %d/3 | verify: %s" % (
+            check_state(t), ", and files changed since" if files_moved(t, live_tree, live_ok) else "", t.get("strikes", 0), lv))
         if t.get("last_check") and not t["last_check"].get("ok") and t["last_check"].get("failing"):
             L.append("  failing: " + ", ".join(t["last_check"]["failing"][:6]))
         if t.get("failed_with"):
@@ -6839,11 +6868,27 @@ def run_suite(store, cmd, kind, tid, timeout):
     return r
 
 
+def suite_had(st):
+    """How many tests the whole suite ran before, as text; "" when nothing shows that it ran any."""
+    b = st.get("baseline") or {}
+    n = max([n for k, n in (st.get("ran") or {}).items() if k.startswith("suite:")] + [
+        b.get("ran") or len(b.get("failures") or [])])
+    return "%d test%s" % (n, "s"[:n != 1]) if n else "tests" if b.get("empty") is False else ""
+
+
 def judge_suite(store, r, covered):
     """(ok, lines) for a regression-suite run: known baseline failures pass, new ones fail and are traced back to
     the earlier task whose tests they are."""
     repo, st, cfg = store.repo, store.st, store.cfg
     said = [r.note] if r.note else []
+    if r.empty:
+        # A new project has no test yet, and many runners exit with an error then: no failure of the task's code. A suite
+        # that ran some before has lost them.
+        r.had = suite_had(st)
+        if not r.had:
+            return True, said + ["PASS regression suite: no test ran in it%s, so only the tasks' own checks count | log %s"
+                                 % (left_out(r), repo.rel(r.log))]
+        r.ok = False
     if r.ok:
         return True, said + report_run(repo, cfg, r, "regression suite", quiet_pass=True)[:1]
     _, wait, new = split_failures(store, r.failing)
@@ -6973,7 +7018,7 @@ def save_steps(st, t, ran):
     """Save what steps of a verify showed: [(step, passed, lines, seconds, run, golden record)]. Lines to print."""
     lines = []
     for s, ok, _, secs, r, last in ran:
-        note_result(st, s["key"], s["fp"], ok, secs, s["env"])
+        note_result(st, s["key"], None if r and r.empty else s["fp"], ok, secs, s["env"])
         if last is not None and s["name"] in st["goldens"]:
             st["goldens"][s["name"]]["last"] = last
         if not ok:
@@ -7035,7 +7080,7 @@ def cmd_verify(args):
         cur_tree, noted = keep_aside(store, t, cur_tree)
         fp, sig = code_fp(store, cur_tree), gate_sig(st, cfg)
         viol = run_guard(repo, st, cfg, t, cur_tree)
-        build = build_needed(store, cur_tree)
+        build = (cfg.get("build_cmd") or "").strip() if args.fresh else build_needed(store, cur_tree)
         steps, late = verify_plan(store, t, cur_tree, args)
         covered = [c for s in steps if s["kind"] == "suite" for c in s["covers"]]
 
@@ -7151,7 +7196,7 @@ def cmd_verify(args):
                     lines += set_pending(store, t, results[-1][0], cur_tree)
                     t["last_check"]["by_verify"] = True
         st["last_verify"] = {"t": now_iso(), "ok": ok, "task": tid, "quick": bool(args.quick or not_run), "tree": cur_tree,
-                             "fp": fp, "sig": sig}
+                             "fp": fp, "sig": sig, "no_tests": any(x[0]["kind"] == "suite" and x[4].empty for x in results)}
         if ok and not args.quick and not not_run:  # it ran every task's check, so it makes up for those that had none
             for d in unproven(st):
                 if d["id"] not in (t["left_out"] if t else []):
@@ -7232,6 +7277,46 @@ def secrets_in(text):
     return [m.group(0) for m in SECRET_RE.finditer(text or "") if not NOT_SECRET_RE.search(m.group(0))]
 
 
+IMPORT_LINE_RE = re.compile(r"^\s*(?:from|import|export|use|(?:pub(?:\([^)]*\))? )?mod|using|source|#\s*include)\b|"
+                            r"\b(?:require|import)\s*\(")
+
+
+def not_in_git(lines, kept_out, tracked):
+    """The untracked files that the new code names: a data file by its name, a module in an import. They stay out of the
+    commit, so the code works here and nowhere else."""
+    names, mods = set(), set()
+    for ln in lines:
+        names.update(re.findall(r"[\w@+][\w.@+-]*", ln))
+        if IMPORT_LINE_RE.search(ln):
+            mods.update(re.findall(r"\w+", ln))
+    have, named = set(p.rsplit("/", 1)[-1] for p in tracked), []
+    for p in kept_out:
+        base = p.rsplit("/", 1)[-1]
+        stem = base.rpartition(".")[0]
+        if stem and base not in have and (base in names or stem in mods and SRC_EXT_RE.search(base)):
+            named.append(p)
+    return named
+
+
+def take_large(store, t, big, args):
+    """New files above snapshot_max_kb are in no snapshot, so the commit would lack them. Once staged they are in both: that
+    happens to those that `--add` names. About others of the task `done` asks, before its verify. Whether any got staged."""
+    repo, cfg = store.repo, store.cfg
+    named, old = [norm_rel(repo.root, a) for a in args.add or []], set(t.get("preexisting_untracked") or [])
+    ask = [(p, "%s (%.1f MB)" % (p, n / 1e6)) for p, n in big if p not in old and p not in named
+           and not LEFTOVER_RE.search(p) and (match_any(p, t["scope"]) or is_test(p, cfg))]
+    if ask:
+        done = ".sci/sci done" + (" -m " + json.dumps(args.message, ensure_ascii=False) if args.message else "")
+        refuse("The commit would lack %s: sci leaves new files above %d KB out." % (
+            few([x[1] for x in ask]), int(cfg.get("snapshot_max_kb", 512))),
+               "Does the project need it? `%s --add %s`. Did a program write it? Put it in .gitignore, then `%s`."
+               % (done, " --add ".join(shlex.quote(x[0]) for x in ask[:6]), done))
+    take = [p for p, _ in big if p in named]
+    if take:
+        git(repo.root, ["--literal-pathspecs", "add", "--"] + take)
+    return bool(take)
+
+
 def ready_to_commit(args):
     """Run what `done` still needs, the lock and the verify, instead of naming the commands: an agent that lost its
     context does not know which of them it had done. None when the task can be committed, else the exit code.
@@ -7243,7 +7328,9 @@ def ready_to_commit(args):
     with locked(store) as (st, cfg):
         t = require_active(st)
         lines = []
-        tree = snapshot(store.repo, cfg)[0]
+        tree, big = snapshot(store.repo, cfg)
+        if big and cfg.get("commit", True) and not args.no_commit and take_large(store, t, big, args):
+            tree = snapshot(store.repo, cfg)[0]
         ready = t.get("verified_full") and verified_changes_since(store, t, tree) is not None
         p = t.get("pending")
         if args.unverified and not ready and p and p.get("passed_tree") != tree:
@@ -7326,6 +7413,14 @@ def cmd_done(args):
         new_untracked = [p for s, p in changes if s != "D" and p not in tracked and (
             (s == "A" and p not in pre_untracked and (is_test(p, cfg) or not LEFTOVER_RE.search(p)))
             or match_any(p, t["scope"]) or p in added_list)]
+        untracked = untracked_list(repo, cfg)
+        for a in added_list[:]:  # also a file that is as it was when the task began
+            more = [p for p in untracked if p == a or p.startswith(a + "/")]
+            if not more and a not in tracked:
+                refuse("`--add %s`: there is no such untracked file." % a, "Is the path right? If git ignores the file and the "
+                       "project needs it: `git add -f %s`, then `.sci/sci done` without this --add." % paths_arg([a]))
+            added_list += more
+            new_untracked += [p for p in more if p not in new_untracked]
         junk = [p for p in new_untracked if not (match_any(p, t["scope"]) or is_test(p, cfg) or p in added_list
                                                  or COMPANION_RE.search(p))]
         if junk:
@@ -7347,7 +7442,7 @@ def cmd_done(args):
             notes.append("Only documentation, comments or layout changed since verify (%s); the verification "
                          "still holds."
                          % ", ".join(doc_only[:5]))
-        dbg, prints, keys, gaps, old_tests = [], [], [], [], {}
+        dbg, prints, keys, gaps, old_tests, new_lines = [], [], [], [], {}, []
         for s, p in changes:
             if s == "D":
                 continue
@@ -7356,6 +7451,7 @@ def cmd_done(args):
             for h in parse_hunks(tree_diff_text(repo, t["start_tree"], cur_tree, p)):
                 if h["rem"] and is_test(p, cfg):
                     old_tests[p] = old_tests.get(p, 0) + len(h["rem"])
+                new_lines += h["add"] if not is_doc(p, cfg) else []
                 for ln in h["add"]:
                     if DEBUG_RE.search(ln):
                         dbg.append("%s: %s" % (p, trunc(ln.strip(), 80)))
@@ -7382,8 +7478,12 @@ def cmd_done(args):
             add_review(st, t["id"], "no-lock", args.no_lock)
         commit, left, same = None, [], True
         # A file that is gone from the snapshot but still there was only ignored during the task.
-        paths = sorted(set(p for s, p in changes if s != "D" or not os.path.lexists(str(repo.root / p))))
+        paths = sorted(set(p for s, p in changes if s != "D" or not os.path.lexists(str(repo.root / p))) | set(new_untracked))
         if paths and cfg.get("commit", True) and not args.no_commit:
+            only_here = not_in_git(new_lines, [p for p in untracked if p not in new_untracked], tracked)
+            if only_here:
+                notes.append("The new code names %s, which git does not have, so it works only here. Needed? `git add %s`, then "
+                             "`git commit -m \"Add %s\"`." % (few(only_here), paths_arg(only_here), few(only_here)))
             for chunk in chunked(new_untracked, 200):
                 git(repo.root, ["--literal-pathspecs", "add", "--"] + chunk)
             to_commit = set(git(repo.root, ["--literal-pathspecs", "diff", "--name-only", "-z", "HEAD", "--"] + paths,
@@ -7394,6 +7494,8 @@ def cmd_done(args):
             pre_dirty = [p for p in to_commit if p in set(t.get("preexisting_dirty") or [])]
             if pre_dirty:
                 notes.append("Committed files that already had uncommitted edits before the task: " + ", ".join(pre_dirty))
+                add_review(st, t["id"], "earlier-edits", "%s had uncommitted edits before %s began; its commit has them too"
+                           % (few(pre_dirty), t["id"]))
             if to_commit:
                 msg = (args.message or t["title"]).strip()
                 if "[%s]" % t["id"] not in msg:
@@ -7503,7 +7605,8 @@ def cmd_done(args):
             # The last task's full verify ran every task's check, the goldens and the suite on these files: it is
             # the final verify, and running it again would only reuse every step.
             st["last_verify"] = {"t": now_iso(), "ok": True, "task": None, "quick": False, "tree": cur_tree,
-                                 "fp": code_fp(store, cur_tree), "sig": gate_sig(st, cfg), "by_done": t["id"]}
+                                 "fp": code_fp(store, cur_tree), "sig": gate_sig(st, cfg), "by_done": t["id"],
+                                 "no_tests": (st.get("last_verify") or {}).get("no_tests")}
         notes += suite_hint(store, paths) + scratch_hint(store)
         st["gaps"] = open_gaps(repo, st) + gaps
         for p, why in sorted(_KEPT_OUT.items()):
@@ -7690,7 +7793,7 @@ def cmd_restore(args):
         patch = save_attempt_patch(repo, t, after, cur_tree, "attempt%d" % n)  # just what was undone, so it applies again
         if t.get("last_check"):
             # Restoring is not a fix attempt: the check that confirms the restored files compares with them.
-            t["last_check"]["tree"] = after
+            t["last_check"].update(tree=after, restored=True)
         fresh = to == "start" and not paths and (t.get("strikes") or t.get("stop"))
         if fresh:  # back to the start: a new approach, so strikes count from zero (stop_cycles stays)
             t.update({"strikes": 0, "stop": None, "resets": int(t.get("resets") or 0) + 1})
@@ -7831,6 +7934,11 @@ def cmd_hyp(args):
             h = next((x for x in st["hyps"] if x["id"] == hid), None)
             if h is None:
                 refuse("No hypothesis %s." % hid, ".sci/sci hyp list")
+            stop = t["stop"] if t and t.get("stop") and h.get("task") == t["id"] else None
+            if stop and not stop.get("runs") and int(hid[1:]) >= stop.get("since_hyp", 0):
+                refuse("No experiment has run since STOP began, so a verdict on %s would be a guess." % hid,
+                       "`.sci/sci run \"<probe>\"`, then .sci/sci hyp %s %s \"<what it showed>\". Did you run one without sci? "
+                       "Run it again with `.sci/sci run`: its output then stays in the log." % (action, hid))
             if t and h.get("task") and h["task"] != t["id"]:
                 mine = [x["id"] for x in st["hyps"] if x.get("task") == t["id"] and x["status"] == "open"]
                 refuse("%s belongs to %s, not to the active task %s. Check the ID." % (hid, h["task"], t["id"]),
@@ -7979,17 +8087,28 @@ def cmd_golden(args):
         for name in names:
             if name not in st["goldens"]:
                 refuse("No golden %s." % name, ".sci/sci golden list")
-        allok, lasts = True, {}
+        allok, lasts, took = True, {}, {}
         for i, name in enumerate(names, 1):
             job_step("golden " + name, i, len(names), None)
-            ok, lines, lasts[name], _ = golden_check_one(store, name)
+            ok, lines, lasts[name], took[name] = golden_check_one(store, name)
             out(lines)
             allok = allok and ok
         with state_lock(repo):
             st, cfg = store.load()
+            t, lv = active_task(st), st.get("last_verify") or {}
             for name, last in lasts.items():
-                if name in st["goldens"]:
-                    st["goldens"][name]["last"] = last
+                if name not in st["goldens"]:
+                    continue
+                st["goldens"][name]["last"] = last
+                if not last["ok"]:  # what passed earlier, on the same files, no longer counts
+                    note_result(st, golden_key(repo, name), None, False, took[name])
+                    if t:
+                        t["verified_tree"] = None
+                    elif lv:
+                        lv.update(ok=False, failed={"label": "golden " + name, "kind": "golden", "name": name,
+                                                    "cmd": st["goldens"][name].get("cmd") or ""})
+                elif (lv.get("failed") or {}).get("name") == name:
+                    del lv["failed"]
             store.log("GOLDEN_CHECK", msg="PASS" if allok else "FAIL", names=names)
             store.save()
         footer(store)
@@ -7999,6 +8118,8 @@ def cmd_golden(args):
     name = args.names[0]
     if not GOLD_NAME_RE.match(name):
         refuse("Bad golden name %r (letters, digits, _ . - only)." % name)
+    if any(v is not None and not 0 <= v < math.inf for v in (args.rtol, args.atol)):
+        refuse("A tolerance is a finite number from 0 up. With `inf` every change passes.")
     if a in ("add", "update"):
         if a == "add" and name in st["goldens"]:
             refuse("Golden %s exists." % name, "To re-record (flagged for review): .sci/sci golden update %s --reason \"...\"" % name)
@@ -8114,6 +8235,8 @@ def cmd_golden(args):
 def cmd_order(args):
     if args.n and args.h:
         refuse("Give either --h or --n, not both.")
+    if any(not 0 < x < math.inf for x in (args.h or []) + (args.n or []) + (args.err or [])):
+        refuse("Resolutions and errors must be finite numbers above 0.")
     hs = args.h or ([1.0 / n for n in args.n] if args.n else None)
     if not hs or not args.err or len(hs) != len(args.err) or len(hs) < 2:
         refuse("Need matching lists with >= 2 entries.", ".sci/sci order --h 0.1 0.05 0.025 --err 1e-2 2.6e-3 6.4e-4 --expect 2")
@@ -8122,8 +8245,8 @@ def cmd_order(args):
     rows, ps = [], []
     for i in range(len(hs) - 1):
         h1, h2, e1, e2 = hs[i], hs[i + 1], errs[i], errs[i + 1]
-        if min(h1, h2, e1, e2) <= 0 or h1 == h2:
-            refuse("Resolutions must differ and errors must be > 0.")
+        if h1 == h2:
+            refuse("The resolutions must differ.")
         p = math.log(e1 / e2) / math.log(h1 / h2)
         ps.append(p)
         rows.append("  h %.4g -> %.4g | err %.4g -> %.4g | observed order p = %.3f" % (h1, h2, e1, e2, p))
@@ -8259,7 +8382,7 @@ def cmd_baseline(args):
                "Record it between tasks, or pass --force if the active task has no changes yet.")
     job_step("baseline", 1, 1, (st.get("durations") or {}).get("baseline:" + cmd))
     r = run_cmd(store, cmd, "baseline", None, int(cfg["verify_timeout"]))
-    switched, why = None, None if r.ok else left_out_tests(r)
+    switched, why = None, None if r.ok or r.empty else left_out_tests(r)
     if why:
         # Tests that never ran cannot be told from known failures later.
         variant = no_stop_variant(cmd, gave_up(r))
@@ -8281,8 +8404,12 @@ def cmd_baseline(args):
         elif before is None and r.failing and any(x.get("started") for x in st["tasks"]):
             add_review(st, st.get("active"), "baseline", "recorded for the first time after work had begun, with %d known "
                        "failure(s): %s" % (len(r.failing), ", ".join(r.failing[:8])))
+        if r.empty and suite_had(st):
+            add_review(st, st.get("active"), "baseline", "recorded again: the suite ran %s before, and now none" % suite_had(st))
+            st["ran"] = {k: n for k, n in st["ran"].items() if not k.startswith("suite:")}
         st["baseline"] = {"t": now_iso(), "cmd": cmd, "rc": r.rc, "failures": r.failing, "head": head_sha(repo),
-                          "failed_n": failure_count(r.lines), "summary": bool(r.summary)}
+                          "failed_n": failure_count(r.lines), "summary": bool(r.summary), "empty": r.empty,
+                          "ran": r.ran[0] if r.ran else None}
         enrolled = args.cmd or not cfg.get("regress_cmd") or switched
         if enrolled:
             store.cfg["regress_cmd"] = cmd  # the suite the baseline describes is the one verify reruns
@@ -8291,8 +8418,15 @@ def cmd_baseline(args):
         atomic_write(repo.dir / "baseline.txt", "\n".join(r.failing) + ("\n" if r.failing else ""))
         store.log("BASELINE", msg=cmd, rc=r.rc, failures=len(r.failing))
         store.save()
-    out(report_run(repo, cfg, r, "baseline", quiet_pass=True))
-    if r.ok:
+    if r.empty:
+        print("NO TEST RAN: `%s` found none%s. Does the project have tests? Then set the command that runs them: .sci/sci baseline "
+              "--cmd \"<command>\". Has it none yet? Fine: the tests that the tasks add run with it from now on. | log %s"
+              % (cmd, left_out(r), repo.rel(r.log)))
+    else:
+        out(report_run(repo, cfg, r, "baseline", quiet_pass=True))
+    if r.empty:
+        pass
+    elif r.ok:
         print("Baseline is green: any failure of this suite later is a regression.")
     elif r.failing:
         print("Recorded %d pre-existing failures (.sci/baseline.txt). They are not your job unless a task says so; "
@@ -8455,11 +8589,27 @@ def cmd_report(args):
         L += ["", "NOT VERIFIED: done according to the agent, but no full test run (`.sci/sci verify`) has covered it:"] + [
             "- %s: %s" % (t["id"], unproven_text(t)) for t in unproven(st)]
     if asked:
+        end = max(t.get("done_at") or "" for t in st["tasks"]) if st["tasks"] and c["done"] == len(st["tasks"]) else ""
         L += ["", "What you asked for (the agent: say for each what was done, and what was not):"] + [
-            '- %s: "%s"' % (q["id"], digest(q["text"], 400)) for q in asked]
+            '- %s%s: "%s"' % (q["id"], " (said after the last task was done)" if end and q["last"] > end else "",
+                              digest(q["text"], 400)) for q in asked]
     lv = st.get("last_verify")
     if lv:
         L += ["", "Last verify: %s %s%s" % ("PASS" if lv["ok"] else "FAIL", ago(lv["t"]), " (quick)" if lv.get("quick") else "")]
+        tree = snapshot(repo, store.cfg)[0]
+        if lv["ok"] and lv.get("tree") and not last_verify_holds(store, tree):
+            files = [p for _, p in tree_changes(repo, lv["tree"], tree)]
+            files = [p for p in files if not is_doc(p, store.cfg)] or (files if lv.get("sig") in (None, gate_sig(st, store.cfg))
+                                                                       else [])
+            L.append("%s. To do that: .sci/sci verify" % (
+                "Files changed since then, and no verify has covered them: " + few(files) if files else
+                "What a verify runs (the suite, the build, a reference output) was changed since then, and no verify ran with it"))
+        late = [t for t in st["tasks"] if t.get("deferred")]
+        if late:
+            L.append("It left the check%s of %s for the final verify, which has not run yet: .sci/sci verify" % (
+                "s"[:len(late) != 1], ids(late)))
+        if lv.get("no_tests"):
+            L.append("The test suite ran no test: only the tasks' own checks show that this works.")
         if not store.cfg.get("regress_cmd"):
             suite = unused_suite(st, store.cfg)
             L += ["The whole test suite never ran with the verify, only the tasks' own checks did. To run it: %s, then .sci/sci "
