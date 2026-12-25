@@ -40,6 +40,8 @@ rediscovering the same facts after every compaction.
 - Keep each step runnable: change, `.sci/sci check`, next change. A PASS saves a restore point. It also runs the
   quick checks of earlier tasks (`check_budget`, 10 s), so you see at once what a change broke elsewhere.
 - Keep the diff small. sci warns above 400 changed lines; split the task instead of pushing on.
+- sci leaves new files above 512 KB out (`snapshot_max_kb`), and `done` asks about those of the task: `--add <file>` commits
+  one that the project needs, such as test data. One that a program wrote belongs in `.gitignore`.
 
 ## 4. Builds and environments
 
@@ -64,8 +66,15 @@ rediscovering the same facts after every compaction.
   `--continue-on-collection-errors` for pytest), and `verify` runs every test when the runner says that it gave up.
 - Slow suites: enroll the relevant subset instead, `.sci/sci baseline --cmd "pytest -q tests/heat"`,
   and leave the full suite to the human or CI.
-- A project that had no tests at `init` has no suite in `verify`. Once it has some, set one:
-  `.sci/sci config set regress_cmd "<command>"`.
+- `verify` runs the whole suite once `baseline` or `.sci/sci config set regress_cmd "<command>"` has set it. Until then
+  only the tasks' own checks run; `NEXT` and the report say so. In a project without any tests, set the command that will
+  run them: the tests that the tasks add then run with every verify.
+- Projects in subfolders: `init` finds them and makes one command of up to four, such as
+  `cd rust && cargo test --no-fail-fast -q && cd ../web && npm test --silent`. With more, set the one that tests what the
+  work is about.
+- A full verify takes longer than the session or a key lasts? `.sci/sci done -m "..." --unverified "<why>"` runs at most 2
+  minutes of it and commits. The task counts as NOT VERIFIED until a full verify passes: tell the human. With enough
+  time left, wait for the verify (`.sci/sci wait`) instead.
 - Slow checks of earlier tasks: when they would add more than `verify_budget` (600 s) to one verify, the slowest
   wait, unless this task touched their files. They run after at most 3 tasks and in the final verify.
 - After a failed verify, `check` reruns only the tests that failed (pytest, unittest, cargo test) or the

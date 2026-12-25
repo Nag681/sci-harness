@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.1] - unreleased
+
+Fixes from an audit of 3.5.0, and what came up while checking it: work that counted as tested and was not, words of the
+human that got lost, and advice that led nowhere. Each was reproduced on 3.5.0 first, and each has a test.
+
+### Added
+- **No time for the full verify? The work is saved and says so.** A full verify can take longer than the session or a key
+  lasts. `done --unverified "<why>"` runs at most 2 minutes of it and commits, unless something fails. The commit, `resume`
+  and the report say NOT VERIFIED until a full verify passes. A verify that takes a minute or more says so when it starts.
+- `init` finds the tests of projects in subfolders (`rust/Cargo.toml`, `web/package.json`).
+- `done` names files that the new code uses and git does not have, and asks before it leaves out a new file above 512 KB
+  that belongs to the task. `--add` takes it, and any other file, also one that is older than the task.
+- The report also names older tests that a task edited, files changed since the last verify, checks that wait for the final
+  one, requests that came after the last task, and review items that disappeared from the list.
+
+### Fixed
+- **A weakened test could be locked and committed.** `done` locks what is not locked yet, and from the lock on a test was
+  compared only with its locked version. `lock` and `done` now compare older tests with their version from the start of
+  the task, and refuse a weaker one. A new test that got easier between its failing check and the lock is listed for the
+  human.
+- **The whole test suite may never have run, and nothing said so.** `NEXT` now names `baseline` before the first task, and
+  as long as the suite has not run, the end of the plan and the report say it. A verify counts only for the suite, the
+  build and the reference outputs it ran with.
+- **A correction was taken for a repetition.** "+5" after "-5" or "C" after "C++" only counted as "said 2 times", and the old
+  text stayed. Of a message over 8,000 characters the middle was lost. Messages are kept whole now, up to 200,000
+  characters.
+- **`resume` showed the oldest notes.** In a long project the newest decisions were missing. Now the newest come first.
+- **`autopilot` never gave up on a test that kept failing on the same code.** Only new results, changed code and finished
+  tasks count as progress. It also goes on until the final verify has passed, and while a long command runs.
+- A project without tests could not begin: `baseline` found none, and every `done` failed on the empty suite. A suite that
+  ran tests before and now runs none fails instead.
+- A commit hook that formats the code left the old text in git's index, and the next plain `git commit` brought it back. One
+  that stops the commit after formatting sent the agent through another round.
+- A failed `golden check` did not take back the verify that had passed before it.
+- `resume` and `restore` said "Check passes" about files that had changed since that check.
+- A damaged `state.json` came back in the version before the last one, so a finished task was active again.
+- STOP accepted a verdict on a hypothesis before any experiment had run.
+- `verify --fresh` skipped the build, and what sci before 3.5 had called a PASS was trusted after an update.
+- `order` crashed on a resolution of 0, and an infinite tolerance was accepted.
+
+### Changed
+- `SKILL.md`: as many tasks as there are changes that can be tested alone, instead of 3 to 12. What the human has just
+  said counts more than the plan.
+
 ## [3.5.0] - 2026-12-23
 
 Made for long sessions with small models: what gets lost when a conversation is summarized, work that falls between

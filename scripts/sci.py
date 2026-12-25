@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "3.5.0"
+VERSION = "3.5.1"
 REGIONS_V = 3  # how sci cuts Rust test regions (see rust_test_spans)
 SD = ".sci"
 SCHEMA = 1
@@ -1510,8 +1510,9 @@ def left_out(r):
 
 def empty_text(r):
     if r.had:
-        return ("NO TEST RAN: the suite ran %s before. Were they moved, or does something (a skip, a filter, a setting) leave them "
-                "all out%s? If another command runs them now: .sci/sci config set regress_cmd \"<command>\"" % (r.had, left_out(r)))
+        return ("NO TEST RAN: the suite ran %s before. Were they moved, or does something (a skip, a filter, a setting) leave "
+                "them all out%s? If another command runs them now: .sci/sci config set regress_cmd \"<command>\""
+                % (r.had, left_out(r)))
     return ("NO TEST RAN: %s ran 0 tests%s, so it proves nothing. Write the "
             "test it names, or correct the name (.sci/sci task amend <ID> --verify \"...\" --reason \"...\"). In Rust, "
             "tests in a file that no `mod` line declares are never compiled."
@@ -3529,7 +3530,7 @@ def compute_next(st, cfg, live_tree=None, live_ok=None, job=None):
         return ("Save what the human asked for, word for word: a summary of this conversation will drop parts of it. "
                 + SAVE_REQUEST + " Then plan the tasks.")
     if not tasks:
-        nxt = ('Plan: explore (.sci/sci map, .sci/sci find <symbol>), then add 3-12 small tasks: '
+        nxt = ('Plan: explore (.sci/sci map, .sci/sci find <symbol>), then add a task for each change that can be tested alone: '
                '.sci/sci task add "<title>" --verify "<cmd>" --scope <path>')
         if not st.get("baseline") and (cfg.get("regress_cmd") or cfg.get("test_cmd")):
             nxt += ". Once, before task 1: .sci/sci baseline"
@@ -8419,8 +8420,9 @@ def cmd_baseline(args):
         store.log("BASELINE", msg=cmd, rc=r.rc, failures=len(r.failing))
         store.save()
     if r.empty:
-        print("NO TEST RAN: `%s` found none%s. Does the project have tests? Then set the command that runs them: .sci/sci baseline "
-              "--cmd \"<command>\". Has it none yet? Fine: the tests that the tasks add run with it from now on. | log %s"
+        print("NO TEST RAN: `%s` found none%s. Does the project have tests? Then set the command that runs them: .sci/sci "
+              "baseline --cmd \"<command>\". Has it none yet? Fine: the tests that the tasks add run with it from now on. | "
+              "log %s"
               % (cmd, left_out(r), repo.rel(r.log)))
     else:
         out(report_run(repo, cfg, r, "baseline", quiet_pass=True))
@@ -8602,8 +8604,8 @@ def cmd_report(args):
             files = [p for p in files if not is_doc(p, store.cfg)] or (files if lv.get("sig") in (None, gate_sig(st, store.cfg))
                                                                        else [])
             L.append("%s. To do that: .sci/sci verify" % (
-                "Files changed since then, and no verify has covered them: " + few(files) if files else
-                "What a verify runs (the suite, the build, a reference output) was changed since then, and no verify ran with it"))
+                "Files changed since then, and no verify has covered them: " + few(files) if files else "What a verify runs "
+                "(the suite, the build, a reference output) was changed since then, and no verify ran with it"))
         late = [t for t in st["tasks"] if t.get("deferred")]
         if late:
             L.append("It left the check%s of %s for the final verify, which has not run yet: .sci/sci verify" % (
@@ -8717,7 +8719,8 @@ START / RECOVER
   resume                          live briefing + NEXT (run after any compaction or when unsure)
   init --objective "..."          once per repo (from the skill: %s <skill>/scripts/sci.py init)
 PLAN
-  request - <<'END_REQUEST'       save what the human asks for, word for word (stdin); alone: list; R3: show one
+  request - <<'END_REQUEST'       save what the human asks for, word for word (stdin); alone: list; R3: show one,
+                                  a long one in parts (R3 --from 10001)
   objective "..."                 set the overall goal
   task add "title" --verify "cmd" [--scope GLOB]... [--inv "invariant"]... [--dep T1]... [--why "..."]
   task list | task show [ID] | task start [ID]
@@ -8738,13 +8741,14 @@ WORK
                                   In Rust source files only the tests (#[cfg(test)], #[test]) are locked
   verify [--quick] [--fresh]      full gate: task + earlier tasks + goldens + regression suite. Reuses a step
                                   that passed on identical code (docs no test reads do not count); --fresh reruns
-                                  all. An earlier task's tests that the suite runs anyway run only there
+                                  all, also the build. An earlier task's tests that the suite runs anyway run only there
   wait [JOB] [--secs N]           output of the background check/verify/run (they return after wait_secs
                                   with STILL RUNNING; their result is saved when they finish) | cancel
   done -m "summary"               lock and verify if that is still missing, commit, start the next task
-                                  [--add FILE]... [--allow-outside "why"] [--allow-secret "why"] [--no-lock "why"]
-                                  [--no-commit]   [--unverified "why"]: no time for a long verify: at most 2 minutes
-                                  of it, then commit; the task is listed as NOT VERIFIED until a full verify passes
+                                  [--add FILE]: also a file that sci leaves out (large, or older than the task)
+                                  [--allow-outside "why"] [--allow-secret "why"] [--no-lock "why"] [--no-commit]
+                                  [--unverified "why"]: no time for a full verify: at most 2 minutes of it, then
+                                  commit; the task is listed as NOT VERIFIED until a full verify passes
   restore [--to green|start] [--paths P]... [--all]    undo this task's changes safely (saved as a patch first);
                                   --to start after STOP is a fresh start: strikes reset; --all: also files
                                   outside the task's scope
@@ -8762,7 +8766,7 @@ INSPECT
   out [RUN] [--grep PAT] [--tail N] [--lines A:B]   read a saved log
   log [-n N] | review | report | baseline [--cmd ..] | pause | unpause
   config [set KEY VALUE | add KEY ITEM | remove KEY ITEM]   e.g. config add ignore_globs "build/**";
-                                  config set autopilot true: with sci's hooks, go on while tasks are open
+                                  config set autopilot true: with sci's hooks, go on until the final verify passes
 """ % (VERSION, PY_HINT)
 
 

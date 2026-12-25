@@ -15,14 +15,15 @@ compatibility: >-
   OpenCode, pi, Cursor).
 allowed-tools: Bash(.sci/sci:*) Read Grep Glob
 metadata:
-  version: "3.5.0"
+  version: "3.5.1"
 ---
 
 # Long coding tasks that stay on track
 
 Long sessions get summarized, and a summary leaves out parts of what the human asked for, of the plan and of the
 test results. `.sci/sci` keeps them in the repository, checks your work and tells you the next step. When your memory
-and `.sci/sci` disagree, believe `.sci/sci`.
+and `.sci/sci` disagree, believe `.sci/sci`. When the human has just said something else, follow the human: save their
+message (`.sci/sci request`) and change the plan.
 
 ## 1. The first command of every session
 
@@ -37,7 +38,7 @@ or `python`. Folder unknown: usually `~/.local/share/agent-skills/sci`, else
 From then on, from the repository root: `.sci/sci <command>`. Not before: a cloned repository can bring a `.sci/`
 folder of its own, and the first command checks that.
 
-**Every command ends with `NEXT: ...`. Do what it says.** After every summary or compaction, and whenever you are
+**Most commands end with `NEXT: ...`. Do what it says.** After every summary or compaction, and whenever you are
 unsure: `.sci/sci resume`.
 
 ## 2. Plan
@@ -48,10 +49,12 @@ unsure: `.sci/sci resume`.
    <their message>
    END_REQUEST
    ```
+   Their answer to a question of yours: `.sci/sci note "<question>: <answer>" --kind decision`.
 2. Look around: `.sci/sci map`, `.sci/sci find <name>`. Save what you learn: `.sci/sci note "<fact, file:line>"`.
 3. `.sci/sci baseline` records which tests fail already; from then on only new failures count. If the code prints
    numbers that must stay the same: `.sci/sci golden add <name> --cmd "<command that prints them>"`.
-4. Add 3-12 small tasks that together cover the whole request, one behavior and 1-3 files each:
+4. Add a task for each change that can be tested on its own, usually one behavior and 1-3 files. Together they cover the
+   whole request; a small fix is one task:
    ```
    .sci/sci task add "<what changes>" --verify "python3 -m pytest tests/test_x.py -q" --scope src/x.py
    ```
@@ -86,7 +89,8 @@ unsure: `.sci/sci resume`.
 2. Never weaken a test to get a pass: no looser assertions, tolerances or timeouts, no skipped or deleted tests, no
    edited seeds, golden values or snapshots. If a test is wrong or must follow an intended change:
    `.sci/sci unlock <file> --reason "<why>"`. The human reviews it.
-3. Only a PASS of `.sci/sci check` or `done` shows that something works. Never claim it without one.
+3. Only a PASS of `.sci/sci check` or `done` shows that something works. Never claim it without one, and never write
+   into `.sci/` yourself (only `.sci/scratch/` is yours).
 4. No guessed numbers. Expected values, constants, tolerances, limits and unit conversions come from something you
    ran (`.sci/sci run "python3 -c 'print(0.5 * 0.1 / 340)'"`) or a source you cite.
 5. `done` makes the commits. Never `git reset --hard`, `git checkout -- <path>`, `git restore`, `git clean`,
@@ -95,7 +99,8 @@ unsure: `.sci/sci resume`.
    with a small experiment, and fix the one the evidence supports.
 7. Keep outputs small: `.sci/sci find`, 50-150 lines of a file at a time, `.sci/sci out <run> --grep <pattern>`.
 8. Do not guess requirements, interfaces or units: `.sci/sci task block <ID> --reason "<question>"`, then go on with
-   another task. sci puts the unfinished files aside until the blocked task starts again.
+   another task. sci puts the unfinished files aside until the blocked task starts again. Once you have the answer:
+   `.sci/sci task unblock <ID> --answer "<answer>"`.
 
 ## 5. Read when it applies
 
@@ -110,4 +115,5 @@ unsure: `.sci/sci resume`.
 ## 6. Finish
 
 When `NEXT` says that all tasks are done, compare the work with `.sci/sci request`, add tasks for what is missing, and
-only then give the human the output of `.sci/sci report`, with every NEEDS YOUR REVIEW item and open question.
+only then give the human the output of `.sci/sci report`, with everything NOT VERIFIED, every NEEDS YOUR REVIEW item and
+every open question.

@@ -1,6 +1,6 @@
 # Worked example: a Verlet integrator, start to finish
 
-A real session, recorded with sci 3.5.0. `...` marks what was cut: long test output and most of the
+A real session, recorded with sci 3.5.1. `...` marks what was cut: long test output and most of the
 `[sci] ... NEXT:` lines. The repository is a toy: `orbit/integrators.py` has `euler()` and `run()` for the harmonic
 oscillator x'' = -x. Copy the pattern, not the numbers.
 
@@ -12,7 +12,7 @@ REFUSED: sci is not set up in /home/me/orbit yet.
 DO: python3 ~/.local/share/agent-skills/sci/scripts/sci.py init --objective "<the user's request, in their own words>"
 
 $ python3 ~/.local/share/agent-skills/sci/scripts/sci.py init --objective "Add a velocity Verlet integrator that conserves energy; keep Euler results unchanged"
-sci 3.5.0 initialized in /home/me/orbit
+sci 3.5.1 initialized in /home/me/orbit
   ...
   test_cmd: .venv/bin/python -m pytest -q
   ...
@@ -167,7 +167,7 @@ PASS task T1: reused (passed on identical code 0s ago)
 PASS golden euler_energy: reused (passed on identical code 0s ago)
 PASS regression suite: reused (passed on identical code 0s ago)
 VERIFY PASS
-DONE T1: Add velocity Verlet step | commit bf37aeddb7
+DONE T1: Add velocity Verlet step | commit 5ed3b887b8
   files: orbit/integrators.py, tests/test_verlet.py
   protected tests (later tasks must not change them): tests/test_verlet.py
 Started the next task:
@@ -190,7 +190,7 @@ Here the conversation was summarized. The first command afterwards is always the
 
 ```
 $ .sci/sci resume
-=== .sci/sci resume | session 2 | main @ bf37aedd | 1 changed/untracked files | sci 3.5.0 ===
+=== .sci/sci resume | session 2 | main @ 5ed3b887 | 1 changed/untracked files | sci 3.5.1 ===
 OBJECTIVE: Add a velocity Verlet integrator that conserves energy; keep Euler results unchanged
 PROGRESS: 1/2 done, 0 blocked, 0 todo
   [x] T1 Add velocity Verlet step
@@ -203,13 +203,13 @@ ACTIVE T2: Report Verlet energies in energy_demo.py
   last check: FAIL 1s ago | strikes 0/3 | verify: never
   failing: tests/test_energy_demo.py::test_demo_reports_verlet_energy
   doing (1s ago): test written and locked; next: add verlet lines to energy_demo.py, then check
-NOTES (2; all in .sci/HANDOFF.md):
+NOTES (the newest first):
   N2 [units] nondimensional: omega = 1, energy = 0.5*(x^2 + v^2)
   N1 [code] integrators: orbit/integrators.py; step(x, v, dt) -> (x, v); run() loops n steps
 GOLDENS: euler_energy OK
 BASELINE: 0 known pre-existing failures (not your job unless a task says so)
 THE HUMAN ASKED (their own words; what they said last counts most):
-  R1 [12-23] "Add a velocity Verlet integrator next to euler(). Energy error below 1e-4 after 10000 steps at dt=0.01. The Euler results must not change. Then show the Verlet energies in energy_demo.py too."
+  R1 [12-25] "Add a velocity Verlet integrator next to euler(). Energy error below 1e-4 after 10000 steps at dt=0.01. The Euler results must not change. Then show the Verlet energies in energy_demo.py too."
 NEXT: Fix the code (not the tests), then `.sci/sci check`. Strike 0/3.
 ```
 
@@ -229,7 +229,7 @@ PASS task T2: reused (passed on identical code 0s ago)
 PASS golden euler_energy: reused (passed on identical code 0s ago)
 PASS regression suite: reused (passed on identical code 0s ago)
 VERIFY PASS
-DONE T2: Report Verlet energies in energy_demo.py | commit cee6931c72
+DONE T2: Report Verlet energies in energy_demo.py | commit d76a716c9f
 ...
 [sci] no active task | NEXT: All tasks done and the final verify passed. Is everything done that the human asked for (`.sci/sci request`)? If not: `.sci/sci task add`. If so: `.sci/sci report`, and give the human the report with every NEEDS YOUR REVIEW item.
 ```
@@ -246,8 +246,8 @@ $ .sci/sci report
 Objective: Add a velocity Verlet integrator that conserves energy; keep Euler results unchanged
 Tasks: 2/2 done, 0 blocked, 0 todo
 
-- T1 [done] Add velocity Verlet step (commit bf37aeddb7)
-- T2 [done] Report Verlet energies in energy_demo.py (commit cee6931c72)
+- T1 [done] Add velocity Verlet step (commit 5ed3b887b8)
+- T2 [done] Report Verlet energies in energy_demo.py (commit d76a716c9f)
 ...
 Last verify: PASS 0s ago
 Goldens: euler_energy OK
